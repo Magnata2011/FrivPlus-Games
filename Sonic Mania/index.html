@@ -294,33 +294,29 @@
 
         var Module = {
             preRun: [function() {
-                FS.mkdir('/saves');
-                FS.mount(IDBFS, {}, '/saves');
-                FS.syncfs(true, function(err) {
-                    if (err) console.log('FS load error:', err);
-                    try {
-                        if (FS.analyzePath('/saves/SaveData.bin').exists) {
-                            var data = FS.readFile('/saves/SaveData.bin');
-                            FS.writeFile('/SaveData.bin', data);
-                            console.log('Save data loaded from IndexedDB');
+                // Cloud saves are injected before the game runtime starts.
+                try {
+                    var cloudSave = sessionStorage.getItem('frivplus:sonic-mania:restore');
+                    if (cloudSave) {
+                        var payload = JSON.parse(cloudSave);
+                        if (payload && payload.format === 'frivplus-sonic-mania-save' &&
+                            payload.version === 1 && payload.encoding === 'base64' &&
+                            typeof payload.data === 'string') {
+                            var binary = atob(payload.data);
+                            var bytes = new Uint8Array(binary.length);
+                            for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                            FS.writeFile('/SaveData.bin', bytes);
+                            sessionStorage.removeItem('frivplus:sonic-mania:restore');
+                            console.info('FrivPlus cloud save loaded.');
                         }
-                    } catch(e) {
-                        console.log('No existing save data found:', e);
                     }
-                });
+                } catch (error) {
+                    console.error('Could not load FrivPlus cloud save:', error);
+                }
             }],
             postRun: [function() {
+                window.__frivPlusSonicReady = true;
                 finishLoading();
-
-                setInterval(function() {
-                    try {
-                        var data = FS.readFile('/SaveData.bin');
-                        FS.writeFile('/saves/SaveData.bin', data);
-                    } catch(e) {}
-                    FS.syncfs(false, function(err) {
-                        if (err) console.log('FS save error:', err);
-                    });
-                }, 5000);
             }],
             print: function(text) { console.log(text); },
             printErr: function(text) { console.error(text); },
@@ -387,6 +383,125 @@
             } catch(e) {}
             FS.syncfs(false, function(err) {});
         });
+    </script>
+    <script>
+        (function () {
+            'use strict';
+            var FORMAT = 'frivplus-sonic-mania-save';
+            var VERSION = 1;
+            var readyPromise = null;
+
+            function waitForGame() {
+                if (readyPromise) return readyPromise;
+                readyPromise = new Promise(function (resolve, reject) {
+                    var started = Date.now();
+                    function check() {
+                        if (window.__frivPlusSonicReady && window.FS && window.FS.readFile) {
+                            resolve();
+                            return;
+                        }
+                        if (Date.now() - started > 120000) {
+                            reject(new Error('Sonic Mania ainda está carregando. Aguarde e tente novamente.'));
+                            return;
+                        }
+                        setTimeout(check, 150);
+                    }
+                    check();
+                });
+                return readyPromise;
+            }
+
+            function bytesToBase64(bytes) {
+                var binary = '';
+                var chunkSize = 0x8000;
+                for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+                    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+                }
+                return btoa(binary);
+            }
+
+            function base64ToBytes(value) {
+                var binary = atob(value);
+                var bytes = new Uint8Array(binary.length);
+                for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                return bytes;
+            }
+
+            window.frivPlusSaveAdapter = {
+                exportSave: async function () {
+                    await waitForGame();
+                    if (!FS.analyzePath('/SaveData.bin').exists) {
+                        throw new Error('O Sonic Mania ainda não criou SaveData.bin. Faça um salvamento dentro do jogo primeiro.');
+                    }
+                    var bytes = FS.readFile('/SaveData.bin');
+                    if (!bytes || !bytes.length) throw new Error('O arquivo de progresso do Sonic Mania está vazio.');
+                    return {
+                        format: FORMAT,
+                        version: VERSION,
+                        encoding: 'base64',
+                        fileName: 'SaveData.bin',
+                        data: bytesToBase64(bytes)
+                    };
+                },
+                importSave: async function (saveData) {
+                    if (!saveData || saveData.format !== FORMAT || saveData.version !== VERSION ||
+                        saveData.encoding !== 'base64' || typeof saveData.data !== 'string') {
+                        throw new Error('Este arquivo não é um salvamento compatível do Sonic Mania.');
+                    }
+                    var bytes;
+                    try { bytes = base64ToBytes(saveData.data); }
+                    catch (_) { throw new Error('O arquivo de salvamento do Sonic Mania está corrompido.'); }
+                    if (!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
+                    // Emscripten reads SaveData.bin during startup, so stage the cloud
+                    // payload in sessionStorage and restart the game to apply it.
+                    sessionStorage.setItem('frivplus:sonic-mania:restore', JSON.stringify(saveData));
+                    return { reloadRequired: true };
+                }
+            };
+
+            window.addEventListener('message', async function (event) {
+                if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+                var message = event.data;
+                if (typeof message.requestId !== 'string') return;
+
+                if (message.type === 'frivplus:save-request') {
+                    try {
+                        var saveData = await window.frivPlusSaveAdapter.exportSave();
+                        window.parent.postMessage({
+                            type: 'frivplus:save-response',
+                            requestId: message.requestId,
+                            slotName: 'Principal',
+                            saveData: saveData
+                        }, event.origin);
+                    } catch (error) {
+                        window.parent.postMessage({
+                            type: 'frivplus:save-response',
+                            requestId: message.requestId,
+                            error: error instanceof Error ? error.message : 'Falha ao exportar o progresso do Sonic Mania.'
+                        }, event.origin);
+                    }
+                }
+
+                if (message.type === 'frivplus:restore-request') {
+                    try {
+                        await window.frivPlusSaveAdapter.importSave(message.saveData);
+                        window.parent.postMessage({
+                            type: 'frivplus:restore-response',
+                            requestId: message.requestId,
+                            success: true
+                        }, event.origin);
+                        setTimeout(function () { window.location.reload(); }, 600);
+                    } catch (error) {
+                        window.parent.postMessage({
+                            type: 'frivplus:restore-response',
+                            requestId: message.requestId,
+                            success: false,
+                            error: error instanceof Error ? error.message : 'Falha ao restaurar o progresso do Sonic Mania.'
+                        }, event.origin);
+                    }
+                }
+            });
+        })();
     </script>
     <script src="https://cdn.jsdelivr.net/gh/UGBONTOP/Sonic-Mania-InYourBrowser@main/Data.js"></script>
     <script async type="text/javascript" src="https://cdn.jsdelivr.net/gh/UGBONTOP/Sonic-Mania-InYourBrowser@refs/heads/main/RSDKv5U.js"></script>
