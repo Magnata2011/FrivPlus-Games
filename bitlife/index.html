@@ -7,6 +7,8 @@ https://discord.gg/gn-math
 <!DOCTYPE html>
 <html lang="en-us">
   <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <base
       href="https://raw.githubusercontent.com/freebuisness/html/main/70-fix2.html"
     />
@@ -233,9 +235,17 @@ https://discord.gg/gn-math
       html {
         margin: 0 auto;
         padding: 0 auto;
-        width: 62vh;
+        width: 100%;
         height: 100%;
+        min-height: 100%;
         overflow: hidden;
+        overscroll-behavior: none;
+        touch-action: manipulation;
+      }
+      @supports (height: 100dvh) {
+        html, body, .webgl-content, #gameContainer {
+          min-height: 100dvh;
+        }
       }
       #links2 {
         position: absolute;
