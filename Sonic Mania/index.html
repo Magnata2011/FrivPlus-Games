@@ -396,7 +396,7 @@
                 readyPromise = new Promise(function (resolve, reject) {
                     var started = Date.now();
                     function check() {
-                        if (window.__frivPlusSonicReady && window.FS && window.FS.readFile) {
+                        if (window.__frivPlusSonicReady && typeof FS !== 'undefined' && FS.readFile) {
                             resolve();
                             return;
                         }
@@ -444,6 +444,7 @@
                     };
                 },
                 importSave: async function (saveData) {
+                    await waitForGame();
                     if (!saveData || saveData.format !== FORMAT || saveData.version !== VERSION ||
                         saveData.encoding !== 'base64' || typeof saveData.data !== 'string') {
                         throw new Error('Este arquivo não é um salvamento compatível do Sonic Mania.');
