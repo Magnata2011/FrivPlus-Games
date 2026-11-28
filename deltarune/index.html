@@ -543,6 +543,9 @@
         return res.text();
       }).then(html => {
          injectAndLoad(html);
+         if (window.frivPlusSaveAdapter && typeof window.frivPlusSaveAdapter.startAutoSaveMonitor === 'function') {
+           window.frivPlusSaveAdapter.startAutoSaveMonitor();
+         }
       }).catch(error => {
         console.error(error);
         frame.src = `${chapterPath}index.html`;
@@ -758,10 +761,101 @@
         }
       };
 
+      var lastSyncedFingerprint = null;
+      var pendingAutoFingerprint = null;
+      var lastAutoAttemptAt = 0;
+      var autoSaveTimer = null;
+
+      function fingerprintSaves(allData) {
+        var hash = 2166136261;
+        var fileCount = 0;
+        function addByte(value) {
+          hash ^= value & 255;
+          hash = Math.imul(hash, 16777619);
+        }
+        Object.keys(allData).sort().forEach(function (key) {
+          var value = allData[key];
+          var contents = value && value.contents;
+          var bytes = contents instanceof Uint8Array
+            ? contents
+            : contents instanceof ArrayBuffer
+              ? new Uint8Array(contents)
+              : typeof contents === 'string'
+                ? new TextEncoder().encode(contents)
+                : null;
+          if (!bytes) return;
+          fileCount++;
+          for (var i = 0; i < key.length; i++) addByte(key.charCodeAt(i));
+          addByte(0);
+          for (var j = 0; j < bytes.length; j++) addByte(bytes[j]);
+          addByte(255);
+        });
+        return fileCount ? fileCount + ':' + (hash >>> 0).toString(16) : '';
+      }
+
+      async function flushGameFilesystem() {
+        var gameWindow = frame && frame.contentWindow;
+        var gameFS = gameWindow && (gameWindow.FS || (gameWindow.Module && gameWindow.Module.FS));
+        var syncGameFS = gameFS && typeof gameFS.syncfs === 'function'
+          ? gameFS.syncfs.bind(gameFS)
+          : gameWindow && typeof gameWindow.Eb === 'function'
+            ? gameWindow.Eb.bind(gameWindow)
+            : null;
+        if (!syncGameFS) return;
+        await new Promise(function (resolve, reject) {
+          syncGameFS(false, function (error) {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      }
+
+      async function scanForAutomaticSave() {
+        if (!gamestarted || pendingAutoFingerprint || Date.now() - lastAutoAttemptAt < 30000) return;
+        try {
+          await flushGameFilesystem();
+          var allData = await getAllSaves();
+          var fingerprint = fingerprintSaves(allData);
+          if (!fingerprint || fingerprint === lastSyncedFingerprint) return;
+
+          var saveData = await window.frivPlusSaveAdapter.exportSave();
+          pendingAutoFingerprint = fingerprint;
+          lastAutoAttemptAt = Date.now();
+          var parentOrigin = '*';
+          try {
+            if (document.referrer) parentOrigin = new URL(document.referrer).origin;
+          } catch (_) {}
+          window.parent.postMessage({
+            type: 'frivplus:auto-save',
+            gameId: GAME_ID,
+            requestId: 'deltarune-auto-' + Date.now(),
+            fingerprint: fingerprint,
+            slotName: 'Principal',
+            saveData: saveData
+          }, parentOrigin);
+        } catch (error) {
+          console.warn('FrivPlus: não foi possível verificar o salvamento automático do Deltarune.', error);
+        }
+      }
+
+      window.frivPlusSaveAdapter.startAutoSaveMonitor = function () {
+        if (autoSaveTimer) return;
+        window.setTimeout(scanForAutomaticSave, 2500);
+        autoSaveTimer = window.setInterval(scanForAutomaticSave, 5000);
+      };
+
       window.addEventListener('message', async function (event) {
         if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
         var message = event.data;
         if (message.gameId !== GAME_ID || typeof message.requestId !== 'string') return;
+
+        if (message.type === 'frivplus:auto-save-ack') {
+          if (message.fingerprint === pendingAutoFingerprint) {
+            if (message.success === true) lastSyncedFingerprint = pendingAutoFingerprint;
+            pendingAutoFingerprint = null;
+          }
+          return;
+        }
 
         if (message.type === 'frivplus:save-request') {
           try {
