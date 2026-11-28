@@ -270,7 +270,11 @@
                         const cursor = cursorRequest.result;
                         if (!cursor) return;
                         const record = cursor.value;
-                        if (record && typeof record === "object" && !(record.timestamp instanceof Date)) {
+                        // O IDBFS usa objetos para diretórios e TypedArrays diretamente para arquivos.
+                        // Corrigimos somente metadados de diretório; não anexamos timestamp aos bytes.
+                        if (record && typeof record === "object" &&
+                            !ArrayBuffer.isView(record) && !(record instanceof ArrayBuffer) &&
+                            !(record.timestamp instanceof Date)) {
                             const timestamp = Number(record.timestamp);
                             record.timestamp = new Date(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now());
                             cursor.update(record);
@@ -400,19 +404,47 @@
       req.onerror=function(){reject(req.error||new Error('Não foi possível abrir os saves do Hollow Knight.'));};
     });
   }
+  function getRecordBytes(value) {
+    if (!value) return null;
+    // Neste port, os arquivos do IDBFS aparecem diretamente como TypedArrays.
+    // Mantemos compatibilidade com registros no formato { contents: ... }.
+    var contents = value.contents !== undefined ? value.contents : value;
+    if (contents instanceof ArrayBuffer) return new Uint8Array(contents);
+    if (ArrayBuffer.isView(contents)) {
+      return new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength);
+    }
+    return null;
+  }
   function findSaveRoot(keys, values) {
     var candidates=[];
+    var observed=[];
     for(var i=0;i<keys.length;i++){
       var key=keys[i];
       if(typeof key!=='string'||!key.endsWith('/user1.dat')) continue;
       var root=key.slice(0,-'user1.dat'.length);
       var sharedIndex=keys.indexOf(root+'shared.dat');
-      var user=values[i], shared=sharedIndex>=0?values[sharedIndex]:null;
-      if(!user||!user.contents||!shared||!shared.contents) continue;
-      candidates.push({root:root,timestamp:Number(user.timestamp)||0});
+      var userBytes=getRecordBytes(values[i]);
+      var sharedBytes=sharedIndex>=0?getRecordBytes(values[sharedIndex]):null;
+      observed.push({
+        root:root,
+        userBytes:userBytes?userBytes.byteLength:0,
+        sharedBytes:sharedBytes?sharedBytes.byteLength:0
+      });
+      if(!userBytes||!userBytes.byteLength||!sharedBytes||!sharedBytes.byteLength) continue;
+      var userValue=values[i];
+      candidates.push({root:root,timestamp:Number(userValue&&userValue.timestamp)||0});
     }
     candidates.sort(function(a,b){return b.timestamp-a.timestamp;});
-    if(!candidates.length) throw new Error('Não foi encontrado um slot do Hollow Knight (user1.dat e shared.dat) no banco /idbfs.');
+    if(!candidates.length) {
+      var details=observed.map(function(item){
+        return item.root+'user1.dat='+item.userBytes+' bytes, shared.dat='+item.sharedBytes+' bytes';
+      }).join('; ');
+      throw new Error(
+        'Não encontrei um slot válido do Hollow Knight: user1.dat e shared.dat precisam conter dados. '+
+        (details?'Slots encontrados: '+details+'. ':'')+
+        'Abra o jogo, carregue ou crie um progresso e tente exportar novamente.'
+      );
+    }
     return candidates[0].root;
   }
   async function readSnapshot(db) {
@@ -434,10 +466,9 @@
         var key=snapshot.keys[i], value=snapshot.values[i];
         if(typeof key!=='string'||key.indexOf(root)!==0) continue;
         var relative=key.slice(root.length);
-        if(!relative||relative.indexOf('/')!==-1||!value||!value.contents) continue;
-        var bytes=value.contents instanceof ArrayBuffer?new Uint8Array(value.contents):
-          ArrayBuffer.isView(value.contents)?new Uint8Array(value.contents.buffer,value.contents.byteOffset,value.contents.byteLength):null;
-        if(!bytes||!bytes.length) continue;
+        if(!relative||relative.indexOf('/')!==-1||!value) continue;
+        var bytes=getRecordBytes(value);
+        if(!bytes||!bytes.byteLength) continue;
         files.push({path:relative,timestamp:Number(value.timestamp)||Date.now(),
           mode:Number(value.mode)||33206,data:toBase64(bytes)});
       }
@@ -463,8 +494,8 @@
           throw new Error('O arquivo de salvamento contém um caminho inválido.');
         var bytes=fromBase64(file.data);
         if(!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
-        return {path:file.path,value:{timestamp:new Date(Number(file.timestamp)||Date.now()),
-          mode:Number(file.mode)||33206,contents:bytes.buffer}};
+        // Os arquivos deste port são persistidos como TypedArrays diretamente no FILE_DATA.
+        return {path:file.path,value:bytes};
       });
       if(!prepared.some(function(file){return file.path==='user1.dat';})||
          !prepared.some(function(file){return file.path==='shared.dat';}))
