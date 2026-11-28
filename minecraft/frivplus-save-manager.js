@@ -3,6 +3,11 @@
 
   const FORMAT = "frivplus-minecraft-backup";
   const FORMAT_VERSION = 1;
+  const CLOUD_FORMAT = "frivplus-minecraft-cloud";
+  const CLOUD_VERSION = 1;
+  const GAME_ID = "minecraft";
+  const MAX_CLOUD_JSON_BYTES = 100 * 1024 * 1024;
+  const AUTO_SAVE_INTERVAL_MS = 8000;
   const GAME_DATABASE_NAMES = new Set(["worlds", "resourcepacks", "resource_packs"]);
   const STORAGE_KEY_PATTERN = /(?:eaglercraft|minecraft)/i;
   const TRUSTED_PARENT_ORIGINS = new Set(["https://frivplus.vercel.app"]);
@@ -270,6 +275,69 @@
     return { backup, blob, filename: `frivplus-minecraft-1.20.6-${date}.backup.${extension}` };
   };
 
+  const createCloudSaveData = async () => {
+    const backup = await createBackupObject();
+    const json = JSON.stringify(backup);
+    const { blob } = await compressJson(json);
+    const compressedBytes = new Uint8Array(await blob.arrayBuffer());
+    const data = bytesToBase64(compressedBytes);
+    const cloudSave = {
+      gameId: GAME_ID,
+      format: CLOUD_FORMAT,
+      version: CLOUD_VERSION,
+      encoding: typeof CompressionStream === "undefined" ? "json-base64" : "gzip-base64",
+      createdAt: backup.createdAt,
+      data
+    };
+
+    const serialized = JSON.stringify(cloudSave);
+    if (new Blob([serialized], { type: "application/json" }).size > MAX_CLOUD_JSON_BYTES) {
+      throw new Error("O salvamento do Minecraft ultrapassa o limite atual de 100 MB da nuvem.");
+    }
+
+    return cloudSave;
+  };
+
+  const decodeCloudSaveData = async (saveData) => {
+    if (!saveData || typeof saveData !== "object" ||
+        saveData.gameId !== GAME_ID ||
+        saveData.format !== CLOUD_FORMAT ||
+        saveData.version !== CLOUD_VERSION ||
+        (saveData.encoding !== "gzip-base64" && saveData.encoding !== "json-base64") ||
+        typeof saveData.data !== "string" || !saveData.data.length) {
+      throw new Error("Este salvamento do Minecraft não é compatível com o FrivPlus.");
+    }
+
+    const bytes = base64ToBytes(saveData.data);
+    let buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+
+    if (saveData.encoding === "gzip-base64") {
+      if (typeof DecompressionStream === "undefined") {
+        throw new Error("Este navegador não consegue descompactar o salvamento do Minecraft.");
+      }
+      const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream("gzip"));
+      buffer = await new Response(stream).arrayBuffer();
+    }
+
+    const backup = JSON.parse(new TextDecoder().decode(buffer));
+    if (!backup || backup.format !== FORMAT || backup.formatVersion !== FORMAT_VERSION ||
+        !Array.isArray(backup.databases) || !Array.isArray(backup.profileStorage)) {
+      throw new Error("O conteúdo do salvamento do Minecraft está inválido ou incompleto.");
+    }
+
+    return backup;
+  };
+
+  const exportSave = async () => ({
+    saveData: await createCloudSaveData(),
+    slotName: "Principal"
+  });
+
+  const importSave = async (saveData) => {
+    const backup = await decodeCloudSaveData(saveData);
+    return restoreBackup(backup);
+  };
+
   const downloadBackup = async () => {
     exportButton.disabled = true;
     importButton.disabled = true;
@@ -435,6 +503,122 @@
     }
   };
 
+  const autoSaveState = {
+    timer: null,
+    running: false,
+    lastFingerprint: null,
+    pendingFingerprint: null,
+    pendingAt: 0,
+    lastAttemptAt: 0
+  };
+
+  const hashText = (text) => {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index) & 0xff;
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16);
+  };
+
+  const getAutoSaveFingerprint = async () => {
+    const databases = await getDatabaseNames();
+    const parts = [];
+
+    for (const database of databases) {
+      const db = await openExistingDatabase(database.name);
+      if (!db) continue;
+      try {
+        const transaction = db.transaction(Array.from(db.objectStoreNames), "readonly");
+        const done = transactionDone(transaction);
+        const storeParts = Array.from(db.objectStoreNames).map((storeName) => {
+          const store = transaction.objectStore(storeName);
+          const countRequest = store.count();
+          return requestResult(countRequest).then((count) => `${storeName}:${count}`);
+        });
+        const counts = await Promise.all(storeParts);
+        await done;
+        parts.push(`${database.name}@${database.version}[${counts.sort().join(",")}]`);
+      } finally {
+        db.close();
+      }
+    }
+
+    const storageEstimate = navigator.storage && typeof navigator.storage.estimate === "function"
+      ? await navigator.storage.estimate()
+      : null;
+    const profileSignature = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key && STORAGE_KEY_PATTERN.test(key)) {
+        profileSignature.push(`${key}:${localStorage.getItem(key) || ""}`);
+      }
+    }
+
+    return hashText(JSON.stringify({
+      databases: parts.sort(),
+      usage: Number(storageEstimate?.usage || 0),
+      profile: profileSignature.sort()
+    }));
+  };
+
+  const getParentOrigin = () => {
+    try {
+      if (document.referrer) return new URL(document.referrer).origin;
+    } catch (_) {}
+    return "*";
+  };
+
+  const postAutoSave = async (fingerprint) => {
+    if (autoSaveState.pendingFingerprint) return;
+    if (Date.now() - autoSaveState.lastAttemptAt < 15000) return;
+
+    const save = await exportSave();
+    autoSaveState.pendingFingerprint = fingerprint;
+    autoSaveState.pendingAt = Date.now();
+    autoSaveState.lastAttemptAt = Date.now();
+
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: "frivplus:auto-save",
+        gameId: GAME_ID,
+        requestId: `minecraft-auto-${Date.now()}`,
+        fingerprint,
+        slotName: save.slotName || "Principal",
+        saveData: save.saveData
+      }, getParentOrigin());
+    }
+  };
+
+  const scanForAutomaticSave = async () => {
+    if (autoSaveState.running || autoSaveState.pendingFingerprint) return;
+    autoSaveState.running = true;
+    try {
+      const fingerprint = await getAutoSaveFingerprint();
+      if (fingerprint === autoSaveState.lastFingerprint) return;
+      await postAutoSave(fingerprint);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/não possui|não encontrado|compatível|100 MB/i.test(message)) {
+        console.warn("[FrivPlus Minecraft] Falha no salvamento automático:", error);
+      }
+    } finally {
+      autoSaveState.running = false;
+    }
+  };
+
+  const startAutoSaveMonitor = () => {
+    if (autoSaveState.timer) return;
+    window.setTimeout(scanForAutomaticSave, 6000);
+    autoSaveState.timer = window.setInterval(scanForAutomaticSave, AUTO_SAVE_INTERVAL_MS);
+  };
+
+  const stopAutoSaveMonitor = () => {
+    if (!autoSaveState.timer) return;
+    window.clearInterval(autoSaveState.timer);
+    autoSaveState.timer = null;
+  };
+
   const handleImportFile = async (file) => {
     importButton.disabled = true;
     exportButton.disabled = true;
@@ -502,6 +686,21 @@
     }
   });
 
+  window.addEventListener("message", async (event) => {
+    if (event.source !== window.parent || !isTrustedParentOrigin(event.origin)) return;
+    const message = event.data;
+    if (!message || typeof message !== "object" || typeof message.requestId !== "string") return;
+
+    if (message.type === "frivplus:auto-save-ack" && message.gameId === GAME_ID) {
+      if (message.fingerprint === autoSaveState.pendingFingerprint) {
+        if (message.success === true) autoSaveState.lastFingerprint = autoSaveState.pendingFingerprint;
+        autoSaveState.pendingFingerprint = null;
+        autoSaveState.pendingAt = 0;
+      }
+      return;
+    }
+  });
+
   // Bridge versioned with the FrivPlus host. It exposes backup transfer only to
   // the FrivPlus production site and its Vercel preview deployments.
   const notifyTrustedParent = (payload, transfer = []) => {
@@ -555,14 +754,24 @@
     }
   });
 
+  window.frivPlusSaveAdapter = Object.freeze({
+    exportSave,
+    importSave,
+    startAutoSaveMonitor,
+    stopAutoSaveMonitor
+  });
+
   window.FrivPlusMinecraftSaveAPI = Object.freeze({
-    protocolVersion: 1,
+    protocolVersion: 2,
     exportBackup: createBackupObject,
     restoreBackup,
+    exportSave,
+    importSave,
     notifyParent: notifyTrustedParent
   });
 
+  startAutoSaveMonitor();
   void refreshStorageStatus();
-  setStatus("O cliente salva mundos automaticamente neste navegador. Exporte um backup para proteger ou transferir seus dados.");
-  notifyTrustedParent({ type: "frivplus:mc1206:ready", protocolVersion: 1 });
+  setStatus("O Minecraft salva localmente e sincroniza checkpoints compatíveis com sua conta FrivPlus.");
+  notifyTrustedParent({ type: "frivplus:mc1206:ready", protocolVersion: 2 });
 })();
