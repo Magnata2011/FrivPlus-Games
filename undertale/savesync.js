@@ -260,6 +260,143 @@
     return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
   }
 
+  // The previous Undertale script mirrored IDBFS records into localStorage
+  // under the "ut" prefix. Keep that legacy snapshot as a fallback, but only
+  // import it when the native save store has no actual save files.
+  function deserializeLegacyValue(serialized) {
+    if (serialized === null || serialized === 'JS:__NULL__') return null;
+    if (serialized === 'JS:__UNDEFINED__') return undefined;
+    if (typeof serialized !== 'string') return serialized;
+
+    if (serialized.indexOf('AB:') === 0) {
+      return base64ToBytes(serialized.slice(3)).buffer;
+    }
+    if (serialized.indexOf('TA:') === 0) {
+      var typed = serialized.slice(3);
+      var separator = typed.indexOf(':');
+      if (separator < 0) return base64ToBytes(typed);
+      var typeName = typed.slice(0, separator);
+      var typedBytes = base64ToBytes(typed.slice(separator + 1));
+      try {
+        var Constructor = window[typeName];
+        if (typeof Constructor === 'function' && Constructor.BYTES_PER_ELEMENT) {
+          return new Constructor(typedBytes.buffer);
+        }
+      } catch (_) {}
+      return typedBytes;
+    }
+    if (serialized.indexOf('BL:') === 0) {
+      return new Blob([base64ToBytes(serialized.slice(3))], { type: 'application/octet-stream' });
+    }
+    if (serialized.indexOf('DATE:') === 0) {
+      return new Date(Number(serialized.slice(5)));
+    }
+    if (serialized.indexOf('JS:') === 0) {
+      return JSON.parse(serialized.slice(3));
+    }
+    if (serialized.indexOf('OBJ:') === 0) {
+      function revive(value) {
+        if (value === null || value === undefined) return value;
+        if (typeof value === 'string') return deserializeLegacyValue(value);
+        if (Array.isArray(value)) return value.map(revive);
+        if (typeof value === 'object') {
+          var output = {};
+          Object.keys(value).forEach(function (key) {
+            output[key] = revive(value[key]);
+          });
+          return output;
+        }
+        return value;
+      }
+      return revive(JSON.parse(serialized.slice(4)));
+    }
+    return serialized;
+  }
+
+  async function migrateLegacyLocalStorageIfNeeded() {
+    var currentRecords = await readAllRecords();
+    var hasNativeSave = currentRecords.some(function (record) {
+      if (!normalizeSaveKey(record.key)) return false;
+      var value = record.value;
+      var contents = value && value.contents !== undefined ? value.contents : value;
+      var bytes = toUint8Array(contents);
+      var mode = Number(value && value.mode);
+      var isDirectory = Number.isFinite(mode) && (mode & 0xF000) === 0x4000;
+      return !!bytes && bytes.length > 0 && !isDirectory;
+    });
+
+    if (hasNativeSave) return 0;
+
+    var legacyRecords = [];
+    try {
+      for (var i = 0; i < window.localStorage.length; i++) {
+        var localKey = window.localStorage.key(i);
+        if (!localKey || localKey.slice(-4) === '::ts' ||
+            localKey.indexOf('ut/_savedata/') !== 0) continue;
+
+        var raw = window.localStorage.getItem(localKey);
+        if (raw === null) continue;
+
+        var key = normalizeSaveKey(localKey.slice(2));
+        if (!key) continue;
+
+        var value = deserializeLegacyValue(raw);
+        var contents = value && value.contents !== undefined ? value.contents : value;
+        var bytes = toUint8Array(contents);
+        if (!bytes) continue;
+
+        legacyRecords.push({
+          key: key,
+          value: {
+            timestamp: new Date(timestampToNumber(value && value.timestamp)),
+            mode: Number.isFinite(Number(value && value.mode))
+              ? Number(value.mode)
+              : 33206,
+            contents: bytes
+          }
+        });
+      }
+    } catch (error) {
+      logWarning('Não foi possível ler o backup legado do localStorage; os dados originais foram mantidos.', error);
+      return 0;
+    }
+
+    if (!legacyRecords.length) return 0;
+
+    var db = await openWritableDatabase();
+    await new Promise(function (resolve, reject) {
+      var transaction;
+      try {
+        transaction = db.transaction(STORE_NAME, 'readwrite');
+        var store = transaction.objectStore(STORE_NAME);
+        legacyRecords.forEach(function (record) {
+          store.put(record.value, record.key);
+        });
+      } catch (error) {
+        db.close();
+        reject(error);
+        return;
+      }
+
+      transaction.oncomplete = function () {
+        db.close();
+        resolve();
+      };
+      transaction.onerror = function () {
+        var error = transaction.error || new Error('Falha ao migrar os saves antigos do UNDERTALE.');
+        db.close();
+        reject(error);
+      };
+      transaction.onabort = function () {
+        var error = transaction.error || new Error('A migração dos saves antigos foi cancelada.');
+        db.close();
+        reject(error);
+      };
+    });
+
+    return legacyRecords.length;
+  }
+
   function createSaveData(records) {
     var files = [];
 
@@ -306,6 +443,7 @@
   }
 
   async function exportSave() {
+    if (window.frivPlusUndertaleReady) await window.frivPlusUndertaleReady;
     // If the runtime is already active, flush its in-memory IDBFS state first.
     try {
       await flushGameFilesystem();
@@ -319,6 +457,7 @@
   }
 
   async function importSave(saveData) {
+    if (window.frivPlusUndertaleReady) await window.frivPlusUndertaleReady;
     if (!saveData ||
         saveData.gameId !== GAME_ID ||
         saveData.format !== FORMAT ||
@@ -431,6 +570,7 @@
   }
 
   async function scanForAutomaticSave() {
+    if (window.frivPlusUndertaleReady) await window.frivPlusUndertaleReady;
     if (scanInProgress) return;
     if (pendingAutoFingerprint && Date.now() - pendingAutoAt < 30000) return;
 
@@ -479,6 +619,21 @@
     window.setTimeout(scanForAutomaticSave, 3000);
     autoSaveTimer = window.setInterval(scanForAutomaticSave, 6000);
   }
+
+  window.frivPlusUndertaleReady = (async function () {
+    try {
+      var migratedCount = await migrateLegacyLocalStorageIfNeeded();
+      if (migratedCount) {
+        console.info('[FrivPlus UNDERTALE] Snapshot legado recuperado:', migratedCount, 'arquivo(s).');
+      }
+      return true;
+    } catch (error) {
+      // Never block the game boot because of an old optional mirror. Its data
+      // remains in localStorage and can be inspected/recovered separately.
+      logWarning('A migração automática do backup legado falhou; o jogo continuará sem apagar os dados antigos.', error);
+      return false;
+    }
+  })();
 
   window.frivPlusSaveAdapter = {
     exportSave: exportSave,
