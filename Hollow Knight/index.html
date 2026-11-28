@@ -269,16 +269,43 @@
                     cursorRequest.onsuccess = () => {
                         const cursor = cursorRequest.result;
                         if (!cursor) return;
+
                         const record = cursor.value;
-                        // O IDBFS usa objetos para diretórios e TypedArrays diretamente para arquivos.
-                        // Corrigimos somente metadados de diretório; não anexamos timestamp aos bytes.
-                        if (record && typeof record === "object" &&
-                            !ArrayBuffer.isView(record) && !(record instanceof ArrayBuffer) &&
-                            !(record.timestamp instanceof Date)) {
-                            const timestamp = Number(record.timestamp);
-                            record.timestamp = new Date(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now());
-                            cursor.update(record);
+                        // O IDBFS do Emscripten espera arquivos como { timestamp, mode, contents }.
+                        // Alguns saves antigos foram gravados como TypedArrays puros; convertemos
+                        // esses valores preservando exatamente seus bytes.
+                        if (ArrayBuffer.isView(record)) {
+                            const contents = new Uint8Array(record.byteLength);
+                            contents.set(new Uint8Array(record.buffer, record.byteOffset, record.byteLength));
+                            cursor.update({
+                                timestamp: new Date(),
+                                mode: 33206,
+                                contents: contents
+                            });
+                        } else if (record instanceof ArrayBuffer) {
+                            cursor.update({
+                                timestamp: new Date(),
+                                mode: 33206,
+                                contents: new Uint8Array(record.slice(0))
+                            });
+                        } else if (record && typeof record === "object") {
+                            const timestamp = record.timestamp instanceof Date
+                                ? record.timestamp
+                                : new Date(Number.isFinite(Number(record.timestamp)) && Number(record.timestamp) > 0
+                                    ? Number(record.timestamp)
+                                    : Date.now());
+
+                            if (record.timestamp !== timestamp ||
+                                !Number.isFinite(Number(record.mode))) {
+                                record.timestamp = timestamp;
+                                // Registros com contents são arquivos; registros sem contents são diretórios.
+                                record.mode = Number.isFinite(Number(record.mode))
+                                    ? Number(record.mode)
+                                    : (record.contents !== undefined ? 33206 : 16877);
+                                cursor.update(record);
+                            }
                         }
+
                         cursor.continue();
                     };
 
@@ -289,7 +316,7 @@
                     tx.onerror = () => {
                         const error = tx.error;
                         db.close();
-                        reject(error || new Error("Falha ao normalizar os timestamps dos saves."));
+                        reject(error || new Error("Falha ao normalizar os saves do Hollow Knight."));
                     };
                     tx.onabort = () => {
                         const error = tx.error;
@@ -511,8 +538,18 @@
           throw new Error('O arquivo de salvamento contém um caminho inválido.');
         var bytes=fromBase64(file.data);
         if(!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
-        // Os arquivos deste port são persistidos como TypedArrays diretamente no FILE_DATA.
-        return {path:file.path,value:bytes};
+        // O IDBFS espera metadados junto ao conteúdo de cada arquivo.
+        var timestamp=Number(file.timestamp);
+        var mode=Number(file.mode);
+        if(!Number.isFinite(mode)||(mode&61440)!==32768) mode=33206;
+        return {
+          path:file.path,
+          value:{
+            timestamp:new Date(Number.isFinite(timestamp)&&timestamp>0?timestamp:Date.now()),
+            mode:mode,
+            contents:bytes
+          }
+        };
       });
       if(!prepared.some(function(file){return file.path==='user1.dat';})||
          !prepared.some(function(file){return file.path==='shared.dat';}))
@@ -537,9 +574,8 @@
               if(relative&&relative.indexOf('/')===-1) store.delete(key);
             }
           });
-          // O IDBFS precisa do registro do diretório pai para montar os arquivos
-          // mesmo quando este navegador ainda não possui nenhum save local.
-          store.put({timestamp:new Date(),mode:16895},root.slice(0,-1));
+          // O diretório pai e todos os arquivos usam o formato nativo do IDBFS.
+          store.put({timestamp:new Date(),mode:16877},root.slice(0,-1));
           prepared.forEach(function(file){store.put(file.value,root+file.path);});
           tx.oncomplete=resolve;
           tx.onerror=function(){reject(tx.error);};
