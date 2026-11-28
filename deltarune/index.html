@@ -258,21 +258,23 @@
       });
     }
 
-    async function setSaveItem(key, textContent) {
+    async function setSaveItem(key, contents) {
       const db = await getDB();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        
-        const uint8Contents = new TextEncoder().encode(textContent);
+        const bytes = contents instanceof Uint8Array
+          ? new Uint8Array(contents)
+          : new TextEncoder().encode(String(contents));
         const emscriptenFileObj = {
           timestamp: new Date(),
-          mode: 33206, 
-          contents: uint8Contents
+          mode: 33206,
+          contents: bytes
         };
 
         tx.objectStore(STORE_NAME).put(emscriptenFileObj, key);
         tx.oncomplete = () => resolve();
         tx.onerror = (e) => reject(e.target.error);
+        tx.onabort = (e) => reject(e.target.error || new Error('A gravação do arquivo de save foi cancelada.'));
       });
     }
 
@@ -665,24 +667,39 @@
           if (!window.JSZip || typeof getAllSaves !== 'function') {
             throw new Error('O sistema de arquivos do Deltarune ainda não está pronto.');
           }
+          // Flush the game's Emscripten filesystem before reading its IndexedDB snapshot.
+          var gameWindow = frame && frame.contentWindow;
+          var gameFS = gameWindow && (gameWindow.FS || (gameWindow.Module && gameWindow.Module.FS));
+          if (gameFS && typeof gameFS.syncfs === 'function') {
+            await new Promise(function (resolve, reject) {
+              gameFS.syncfs(false, function (error) {
+                if (error) reject(error);
+                else resolve();
+              });
+            });
+          }
+
           var allData = await getAllSaves();
           var zip = new window.JSZip();
           var count = 0;
 
           Object.keys(allData).forEach(function (key) {
-            if (!key.includes('filech') && !key.includes('dr_') && !key.includes('_savedata')) return;
+            if (!key.includes('filech') && !key.includes('dr_')) return;
             var value = allData[key];
-            var rawText = '';
-            if (value && value.contents) {
-              rawText = new TextDecoder().decode(value.contents);
+            var bytes = null;
+            if (value && value.contents instanceof Uint8Array) {
+              bytes = new Uint8Array(value.contents);
+            } else if (value && value.contents instanceof ArrayBuffer) {
+              bytes = new Uint8Array(value.contents);
             } else if (typeof value === 'string') {
-              rawText = value;
+              bytes = new TextEncoder().encode(value);
             } else {
               return;
             }
-            var cleanKey = key.replace(/^\/_savedata\//, '');
-            if (!cleanKey || cleanKey.includes('..')) return;
-            zip.file(cleanKey, rawText);
+            var cleanKey = key.replace(/^\\/_savedata\\//, '').replace(/^\\/+/, '');
+            if (!cleanKey || cleanKey.split('/').some(function (part) { return part === '..'; })) return;
+            // Preserve the original bytes to avoid corrupting non-text save data.
+            zip.file(cleanKey, bytes);
             count++;
           });
 
@@ -720,7 +737,7 @@
             if (entry.dir) return;
             var normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
             if (!normalized || normalized.split('/').some(function (part) { return part === '..'; })) return;
-            entries.push(entry.async('string').then(function (content) {
+            entries.push(entry.async('uint8array').then(function (content) {
               var fullKey = '/_savedata/' + normalized;
               return setSaveItem(fullKey, content);
             }));
