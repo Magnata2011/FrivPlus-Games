@@ -45,7 +45,15 @@ https://discord.gg/gn-math
       }
     </style>
     <link rel="canonical" href="https://terraria.mercurywork.shop" />
-    <script type="module" crossorigin="" src="main.js"></script>
+    <script type="module">
+      // Não iniciar o runtime antes de aplicar uma restauração pendente no OPFS.
+      try {
+        await window.frivPlusTerrariaReady;
+      } catch (error) {
+        console.error("FrivPlus: falha ao preparar os saves do Terraria:", error);
+      }
+      await import(new URL("main.js", document.baseURI).href);
+    </script>
   </head>
 
   <body>
@@ -55,20 +63,17 @@ https://discord.gg/gn-math
     <script>
     (function () {
       'use strict';
-      var GAME_ID = 'terraria';
-      var FORMAT = 'frivplus-terraria-idbfs';
-      var VERSION = 1;
-      var DB_ROOT = '/libsdl/Content';
-      var pendingKey = 'frivplus:' + GAME_ID + ':restore';
-      var wasmValue;
-      var fsReadyResolve;
-      var fsReadyReject;
-      var fsReady = new Promise(function (resolve, reject) {
-        fsReadyResolve = resolve;
-        fsReadyReject = reject;
-      });
 
-      function bytesToBase64(bytes) {
+      var GAME_ID = 'terraria';
+      var FORMAT = 'frivplus-terraria-opfs';
+      var VERSION = 2;
+      var PENDING_KEY = 'frivplus:terraria:restore';
+      var RESTORE_ERROR_KEY = 'frivplus:terraria:restore-error';
+      var SAVE_FILE_RE = /\.(?:plr|wld|twld|tplr|map)(?:\.bak)?$/i;
+      var MAX_FILE_SIZE = 50 * 1024 * 1024;
+      var MAX_FILES = 500;
+
+      function toBase64(bytes) {
         var binary = '';
         for (var offset = 0; offset < bytes.length; offset += 0x8000) {
           binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
@@ -76,129 +81,210 @@ https://discord.gg/gn-math
         return btoa(binary);
       }
 
-      function base64ToBytes(value) {
+      function fromBase64(value) {
         var binary = atob(value);
         var bytes = new Uint8Array(binary.length);
         for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         return bytes;
       }
 
-      function syncFilesystem(FS, populate) {
-        return new Promise(function (resolve, reject) {
-          FS.syncfs(Boolean(populate), function (error) {
-            if (error) reject(error);
-            else resolve();
-          });
-        });
-      }
-
-      function isSaveFile(path) {
-        return /\.(plr|wld|twld|tplr|bak)$/i.test(path);
-      }
-
-      function collectDirectory(FS, directory, output) {
-        var names;
-        try { names = FS.readdir(directory); }
-        catch (_) { return; }
-        names.forEach(function (name) {
-          if (name === '.' || name === '..') return;
-          var path = directory + '/' + name;
-          var stat;
-          try { stat = FS.stat(path); } catch (_) { return; }
-          if (FS.isDir(stat.mode)) {
-            collectDirectory(FS, path, output);
-          } else if (isSaveFile(path)) {
-            var bytes = FS.readFile(path);
-            if (bytes && bytes.length) {
-              output.push({
-                path: path.slice((DB_ROOT + '/').length),
-                data: bytesToBase64(bytes)
-              });
-            }
-          }
-        });
-      }
-
-      function ensureDirectory(FS, path) {
-        var current = '';
-        path.split('/').filter(Boolean).forEach(function (part) {
-          current += '/' + part;
-          try { FS.mkdir(current); }
-          catch (error) {
-            if (!FS.analyzePath(current).exists) throw error;
-          }
-        });
-      }
-
-      function applyPendingRestore(FS) {
-        var raw = sessionStorage.getItem(pendingKey);
-        if (!raw) return Promise.resolve(false);
-        var saveData = JSON.parse(raw);
-        if (!saveData || saveData.gameId !== GAME_ID || saveData.format !== FORMAT ||
-            saveData.version !== VERSION || !Array.isArray(saveData.files) || !saveData.files.length) {
-          throw new Error('Formato de salvamento do Terraria incompatível.');
+      function getOPFSRoot() {
+        if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+          return Promise.reject(new Error('Este navegador não disponibilizou o armazenamento OPFS usado pelo Terraria.'));
         }
-        saveData.files.forEach(function (file) {
-          if (!file || typeof file.path !== 'string' ||
-              !/^(Players|Worlds)\/[A-Za-z0-9 _().-]+\.(plr|wld|twld|tplr|bak)$/i.test(file.path) ||
-              typeof file.data !== 'string') {
-            throw new Error('O pacote contém um caminho de arquivo inválido.');
+        return navigator.storage.getDirectory();
+      }
+
+      function isSavePath(path) {
+        return SAVE_FILE_RE.test(path);
+      }
+
+      async function scanDirectory(directory, prefix, output, depth) {
+        if (depth > 12) return;
+
+        for await (var entry of directory.values()) {
+          var path = prefix ? prefix + '/' + entry.name : entry.name;
+
+          if (entry.kind === 'directory') {
+            await scanDirectory(entry, path, output, depth + 1);
+            continue;
           }
-          var target = DB_ROOT + '/' + file.path;
-          ensureDirectory(FS, target.substring(0, target.lastIndexOf('/')));
-          var bytes = base64ToBytes(file.data);
-          if (!bytes.length) throw new Error('Um arquivo de salvamento está vazio.');
-          FS.writeFile(target, bytes);
-        });
-        return syncFilesystem(FS, false).then(function () {
-          sessionStorage.removeItem(pendingKey);
-          console.info('FrivPlus: progresso do Terraria restaurado.');
+
+          if (!isSavePath(path)) continue;
+          if (output.length >= MAX_FILES) {
+            throw new Error('O Terraria possui mais de ' + MAX_FILES + ' arquivos de salvamento; exportação interrompida por segurança.');
+          }
+
+          var file = await entry.getFile();
+          if (!file.size) continue;
+          if (file.size > MAX_FILE_SIZE) {
+            throw new Error('O arquivo "' + path + '" excede o limite de 50 MB.');
+          }
+
+          var bytes = new Uint8Array(await file.arrayBuffer());
+          output.push({
+            path: path,
+            data: toBase64(bytes),
+            lastModified: file.lastModified || null
+          });
+        }
+      }
+
+      async function listRootEntries(root) {
+        var entries = [];
+        for await (var entry of root.values()) {
+          entries.push(entry.name + (entry.kind === 'directory' ? '/' : ''));
+          if (entries.length >= 30) break;
+        }
+        return entries;
+      }
+
+      function normalizeSavePath(inputPath, legacyFormat) {
+        if (typeof inputPath !== 'string' || !inputPath || inputPath.length > 1024) {
+          throw new Error('O pacote contém um caminho de salvamento inválido.');
+        }
+
+        var path = inputPath.replace(/\\/g, '/');
+        if (path.charAt(0) === '/' || path.indexOf('\0') !== -1) {
+          throw new Error('O pacote contém um caminho absoluto inválido.');
+        }
+
+        // Compatibilidade com a versão anterior, que exportava caminhos relativos a /libsdl/Content.
+        if (path.indexOf('libsdl/') === 0) path = path.slice('libsdl/'.length);
+        var parts = path.split('/');
+        if (parts.some(function (part) {
+          return !part || part === '.' || part === '..' || part.length > 255;
+        })) {
+          throw new Error('O pacote contém um caminho de arquivo inválido.');
+        }
+
+        if (!parts.some(function (part) {
+          return /^(Players|Worlds|Maps?)$/i.test(part);
+        }) || !isSavePath(path)) {
+          throw new Error('O pacote contém um arquivo que não parece ser um salvamento do Terraria.');
+        }
+
+        if (legacyFormat && !/^Content\//i.test(path)) {
+          path = 'Content/' + path;
+        }
+
+        return path;
+      }
+
+      async function writeOPFSFile(root, path, bytes) {
+        var parts = path.split('/');
+        var directory = root;
+
+        for (var i = 0; i < parts.length - 1; i++) {
+          directory = await directory.getDirectoryHandle(parts[i], { create: true });
+        }
+
+        var fileHandle = await directory.getFileHandle(parts[parts.length - 1], { create: true });
+        var writable = await fileHandle.createWritable({ keepExistingData: false });
+        try {
+          await writable.write(bytes);
+          await writable.close();
+        } catch (error) {
+          try { await writable.abort(); } catch (_) {}
+          throw error;
+        }
+      }
+
+      function validatePackage(saveData) {
+        var legacyFormat = saveData &&
+          saveData.format === 'frivplus-terraria-idbfs' &&
+          saveData.version === 1;
+
+        var currentFormat = saveData &&
+          saveData.format === FORMAT &&
+          saveData.version === VERSION;
+
+        if (!saveData || saveData.gameId !== GAME_ID ||
+            (!legacyFormat && !currentFormat) ||
+            !Array.isArray(saveData.files) || !saveData.files.length) {
+          throw new Error('Este arquivo não é um salvamento compatível do Terraria.');
+        }
+
+        if (saveData.files.length > MAX_FILES) {
+          throw new Error('O pacote contém arquivos demais para ser restaurado com segurança.');
+        }
+
+        return { legacyFormat: legacyFormat };
+      }
+
+      async function applySavePackage(saveData) {
+        var validation = validatePackage(saveData);
+        var root = await getOPFSRoot();
+        var written = 0;
+        var seen = Object.create(null);
+
+        for (var i = 0; i < saveData.files.length; i++) {
+          var file = saveData.files[i];
+          if (!file || typeof file.data !== 'string') {
+            throw new Error('O pacote contém dados de arquivo inválidos.');
+          }
+
+          var path = normalizeSavePath(file.path, validation.legacyFormat);
+          if (seen[path]) continue;
+          seen[path] = true;
+
+          var bytes = fromBase64(file.data);
+          if (!bytes.length || bytes.length > MAX_FILE_SIZE) {
+            throw new Error('O arquivo "' + path + '" está vazio ou excede 50 MB.');
+          }
+
+          await writeOPFSFile(root, path, bytes);
+          written++;
+        }
+
+        if (!written) throw new Error('Nenhum arquivo válido foi encontrado no pacote.');
+        return written;
+      }
+
+      // A importação é aplicada antes de main.js iniciar o Terraria e montar o OPFS em /libsdl.
+      window.frivPlusTerrariaReady = (async function () {
+        var pending = sessionStorage.getItem(PENDING_KEY);
+        if (!pending) return true;
+
+        try {
+          var saveData = JSON.parse(pending);
+          var restored = await applySavePackage(saveData);
+          sessionStorage.removeItem(PENDING_KEY);
+          sessionStorage.removeItem(RESTORE_ERROR_KEY);
+          console.info('FrivPlus: ' + restored + ' arquivo(s) do Terraria restaurado(s) no OPFS.');
           return true;
-        });
-      }
-
-      function attachFilesystemHook(value) {
-        var FS = value && value.Module && value.Module.FS;
-        if (!FS || FS.__frivPlusTerrariaHooked) return;
-        FS.__frivPlusTerrariaHooked = true;
-        var originalSyncfs = FS.syncfs.bind(FS);
-        FS.syncfs = function (populate, callback) {
-          if (!populate || typeof callback !== 'function') {
-            return originalSyncfs(populate, callback);
-          }
-          return originalSyncfs(populate, function (error) {
-            if (error) return callback(error);
-            applyPendingRestore(FS).then(function () {
-              callback(null);
-            }).catch(function (restoreError) {
-              console.error('FrivPlus Terraria restore failed:', restoreError);
-              callback(restoreError);
-            });
-          });
-        };
-        fsReadyResolve(FS);
-      }
-
-      Object.defineProperty(window, 'wasm', {
-        configurable: true,
-        enumerable: true,
-        get: function () { return wasmValue; },
-        set: function (value) {
-          wasmValue = value;
-          attachFilesystemHook(value);
+        } catch (error) {
+          var message = error instanceof Error ? error.message : String(error);
+          sessionStorage.removeItem(PENDING_KEY);
+          sessionStorage.setItem(RESTORE_ERROR_KEY, message);
+          console.error('FrivPlus: falha ao restaurar o progresso do Terraria:', error);
+          return false;
         }
-      });
+      })();
 
       window.frivPlusSaveAdapter = {
         exportSave: async function () {
-          var FS = await fsReady;
-          await syncFilesystem(FS, false);
-          var files = [];
-          collectDirectory(FS, DB_ROOT + '/Players', files);
-          collectDirectory(FS, DB_ROOT + '/Worlds', files);
-          if (!files.length) {
-            throw new Error('O Terraria ainda não criou arquivos de personagem ou mundo. Crie/salve um personagem ou mundo e tente novamente.');
+          var previousError = sessionStorage.getItem(RESTORE_ERROR_KEY);
+          if (previousError) {
+            sessionStorage.removeItem(RESTORE_ERROR_KEY);
+            throw new Error('A restauração anterior do Terraria não foi concluída: ' + previousError);
           }
+
+          await window.frivPlusTerrariaReady;
+          var root = await getOPFSRoot();
+          var files = [];
+          await scanDirectory(root, '', files, 0);
+
+          if (!files.length) {
+            var roots = await listRootEntries(root);
+            throw new Error(
+              'Não encontrei arquivos de personagem ou mundo no OPFS do Terraria (.plr/.wld). ' +
+              'Pastas encontradas no armazenamento: ' + (roots.join(', ') || '(vazio)') +
+              '. Termine de criar um personagem ou mundo, entre nele e volte ao menu para garantir que o jogo salvou antes de exportar.'
+            );
+          }
+
+          files.sort(function (a, b) { return a.path.localeCompare(b.path); });
           return {
             gameId: GAME_ID,
             format: FORMAT,
@@ -207,12 +293,10 @@ https://discord.gg/gn-math
             files: files
           };
         },
+
         importSave: async function (saveData) {
-          if (!saveData || saveData.gameId !== GAME_ID || saveData.format !== FORMAT ||
-              saveData.version !== VERSION || !Array.isArray(saveData.files) || !saveData.files.length) {
-            throw new Error('Este arquivo não é um salvamento compatível do Terraria.');
-          }
-          sessionStorage.setItem(pendingKey, JSON.stringify(saveData));
+          validatePackage(saveData);
+          sessionStorage.setItem(PENDING_KEY, JSON.stringify(saveData));
           return { reloadRequired: true };
         }
       };
