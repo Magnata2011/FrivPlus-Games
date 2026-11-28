@@ -409,7 +409,7 @@
           throw new Error('O arquivo de salvamento contém um caminho inválido.');
         var bytes=fromBase64(file.data);
         if(!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
-        return {path:file.path,value:{timestamp:Number(file.timestamp)||Date.now(),
+        return {path:file.path,value:{timestamp:new Date(Number(file.timestamp)||Date.now()),
           mode:Number(file.mode)||33206,contents:bytes.buffer}};
       });
       if(!prepared.some(function(file){return file.path==='user1.dat';})||
