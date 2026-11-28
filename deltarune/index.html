@@ -227,34 +227,90 @@
     const DB_NAME = '/_savedata';
     const STORE_NAME = 'FILE_DATA';
 
-    function getDB() {
+    // IDBFS uses the mount path as its database name. Reading must never
+    // create an empty database: doing so can hide the fact that the game has
+    // not mounted/synced its real save filesystem yet.
+    function openSaveDB(createIfMissing) {
       return new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME);
-        request.onupgradeneeded = (e) => {
-          e.target.result.createObjectStore(STORE_NAME);
+        let request;
+        try {
+          const gameWindow = typeof frame !== 'undefined' && frame && frame.contentWindow;
+          const idb = gameWindow && gameWindow.indexedDB ? gameWindow.indexedDB : window.indexedDB;
+          request = idb.open(DB_NAME);
+        } catch (error) {
+          reject(error);
+          return;
+        }
+
+        request.onupgradeneeded = (event) => {
+          if (!createIfMissing) {
+            try { event.target.transaction.abort(); } catch (_) {}
+            return;
+          }
+          const db = event.target.result;
+          const store = db.objectStoreNames.contains(STORE_NAME)
+            ? event.target.transaction.objectStore(STORE_NAME)
+            : db.createObjectStore(STORE_NAME);
+          if (!store.indexNames.contains('timestamp')) {
+            store.createIndex('timestamp', 'timestamp', { unique: false });
+          }
         };
-        request.onsuccess = (e) => resolve(e.target.result);
-        request.onerror = (e) => reject(e.target.error);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = (event) => {
+          if (!createIfMissing && event.target.error && event.target.error.name === 'AbortError') {
+            resolve(null);
+          } else {
+            reject(event.target.error);
+          }
+        };
       });
     }
 
+    function getDB() {
+      return openSaveDB(true);
+    }
+
     async function getAllSaves() {
-      const db = await getDB();
+      const db = await openSaveDB(false);
+      if (!db) return {};
+
       return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.close();
+          resolve({});
+          return;
+        }
+
+        let tx;
+        try {
+          tx = db.transaction(STORE_NAME, 'readonly');
+        } catch (error) {
+          db.close();
+          reject(error);
+          return;
+        }
+
         const store = tx.objectStore(STORE_NAME);
         const request = store.openCursor();
         const data = {};
-        request.onsuccess = (e) => {
-          const cursor = e.target.result;
+        request.onsuccess = (event) => {
+          const cursor = event.target.result;
           if (cursor) {
-            data[cursor.key] = cursor.value;
+            data[String(cursor.key)] = cursor.value;
             cursor.continue();
           } else {
+            db.close();
             resolve(data);
           }
         };
-        request.onerror = (e) => reject(e.target.error);
+        request.onerror = (event) => {
+          db.close();
+          reject(event.target.error);
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error || new Error('A leitura do banco de saves do Deltarune foi cancelada.'));
+        };
       });
     }
 
