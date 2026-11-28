@@ -744,7 +744,7 @@
       async function readGameSaveFiles() {
         var runtime = getGameRuntime();
         var gxmfs = runtime && runtime.GXMFS;
-        if (gxmfs && typeof gxmfs.kk === 'function' && typeof gxmfs.nk === 'function') {
+        if (runtime && runtime.oprt && runtime.oprt.gameStorage && gxmfs && typeof gxmfs.kk === 'function' && typeof gxmfs.nk === 'function') {
           // Flush local filesystem changes to the connected cloud storage first.
           if (typeof gxmfs.Ck === 'function') {
             await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
@@ -771,7 +771,7 @@
       async function writeGameSaveFile(path, bytes) {
         var runtime = getGameRuntime();
         var gxmfs = runtime && runtime.GXMFS;
-        if (gxmfs && typeof gxmfs.Ak === 'function') {
+        if (runtime && runtime.oprt && runtime.oprt.gameStorage && gxmfs && typeof gxmfs.Ak === 'function') {
           await gxmfsCall(gxmfs.Ak, path, {
             timestamp: new Date(),
             mode: 33206,
@@ -795,7 +795,7 @@
           var gameFS = gameWindow && (gameWindow.FS || (gameWindow.Module && gameWindow.Module.FS));
           var syncGameFS = gameFS && typeof gameFS.syncfs === 'function'
             ? gameFS.syncfs.bind(gameFS)
-            : gameWindow && typeof gameWindow.Eb === 'function'
+            : gameWindow && gameWindow.oprt && gameWindow.oprt.gameStorage && typeof gameWindow.Eb === 'function'
               ? gameWindow.Eb.bind(gameWindow)
               : null;
           if (syncGameFS) {
@@ -869,7 +869,7 @@
             if (!normalized || normalized.split('/').some(function (part) { return part === '..'; })) return;
             entries.push(entry.async('uint8array').then(function (content) {
               var fullKey = '/_savedata/' + normalized;
-              return setSaveItem(fullKey, content);
+              return writeGameSaveFile(fullKey, content);
             }));
           });
 
@@ -916,7 +916,7 @@
       async function flushGameFilesystem() {
         var gameWindow = frame && frame.contentWindow;
         var gxmfs = gameWindow && gameWindow.GXMFS;
-        if (gxmfs && typeof gxmfs.Ck === 'function') {
+        if (gameWindow && gameWindow.oprt && gameWindow.oprt.gameStorage && gxmfs && typeof gxmfs.Ck === 'function') {
           await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
           return;
         }
