@@ -689,7 +689,9 @@
           var count = 0;
 
           Object.keys(allData).forEach(function (key) {
-            if (!key.includes('filech') && !key.includes('dr_')) return;
+            // The /_savedata database belongs exclusively to this Deltarune
+            // Emscripten filesystem. Save filenames vary by chapter, so do not
+            // guess them using prefixes such as "filech" or "dr_".
             var value = allData[key];
             var bytes = null;
             if (value && value.contents instanceof Uint8Array) {
