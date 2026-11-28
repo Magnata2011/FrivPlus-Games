@@ -470,7 +470,7 @@
     var observed=[];
     for(var i=0;i<keys.length;i++){
       var key=keys[i];
-      if(typeof key!=='string'||!key.endsWith('/user1.dat')) continue;
+      if(typeof key!=='string'||!key.startsWith('/idbfs/')||!key.endsWith('/user1.dat')) continue;
       var root=key.slice(0,-'user1.dat'.length);
       var sharedIndex=keys.indexOf(root+'shared.dat');
       var userBytes=getRecordBytes(values[i]);
