@@ -17,6 +17,9 @@
   let cloudSyncResolved = false;
   let saveWorker = null;
   let workerRequestSequence = 0;
+  let mutationVersion = 0;
+  let hooksInstalled = false;
+  const watchedTransactions = new WeakSet();
   const workerRequests = new Map();
 
   const statusNode = document.getElementById("fp-save-status");
@@ -310,14 +313,16 @@
     catch (error) { workerRequests.delete(id); reject(error); }
   });
 
-  const createCloudSaveData = async () => {
+  const createCloudSaveFile = async () => {
     const result = await runSaveWorker("export", { profileStorage: exportProfileStorage() });
-    const cloudSave = result && result.saveData;
-    if (!cloudSave || typeof cloudSave.data !== "string") throw new Error("O worker não retornou um salvamento válido do Minecraft.");
-    if (new Blob([JSON.stringify(cloudSave)], { type: "application/json" }).size > MAX_CLOUD_JSON_BYTES) {
+    const saveFile = result && result.saveFile;
+    if (!(saveFile instanceof Blob) || saveFile.type !== "application/json") {
+      throw new Error("O worker não retornou um arquivo de salvamento válido do Minecraft.");
+    }
+    if (saveFile.size > MAX_CLOUD_JSON_BYTES) {
       throw new Error("O salvamento do Minecraft ultrapassa o limite atual de 100 MB da nuvem.");
     }
-    return cloudSave;
+    return saveFile;
   };
 
   const decodeCloudSaveData = async (saveData) => {
@@ -350,25 +355,34 @@
     return backup;
   };
 
-  const exportSave = async () => ({
-    saveData: await createCloudSaveData(),
-    slotName: "Principal"
-  });
+  const exportSave = async () => {
+    const snapshotMutationVersion = mutationVersion;
+    const saveFile = await createCloudSaveFile();
+    return { saveFile, slotName: "Mundos e perfil", mutationVersion: snapshotMutationVersion };
+  };
 
   const importSave = async (saveData, options = {}) => {
+    const dirtyValue = localStorage.getItem(DIRTY_KEY);
+    const dirtyTimestamp = dirtyValue
+      ? (/^\d+$/.test(dirtyValue) ? Number(dirtyValue) : Date.parse(dirtyValue) || 0)
+      : 0;
+    const lastSyncValue = localStorage.getItem(LAST_SYNC_KEY);
+    const lastSyncTimestamp = lastSyncValue ? Date.parse(lastSyncValue) || 0 : 0;
+    // Never overwrite a write that occurred after the host compared local and cloud state.
+    const mergeOnly = options.mergeOnly === true || (dirtyTimestamp > 0 && dirtyTimestamp > lastSyncTimestamp);
     const payload = saveData instanceof ArrayBuffer ? { buffer: saveData } : { saveData };
     const transfer = saveData instanceof ArrayBuffer ? [saveData] : [];
-    const result = await runSaveWorker("restore", { ...payload, mergeOnly: options.mergeOnly === true }, transfer);
+    const result = await runSaveWorker("restore", { ...payload, mergeOnly }, transfer);
     if (Array.isArray(result.profileStorage)) {
       for (const entry of result.profileStorage) {
         if (!entry || typeof entry.key !== "string" || !STORAGE_KEY_PATTERN.test(entry.key) ||
             entry.key.startsWith("frivplus:minecraft:") || typeof entry.value !== "string") continue;
-        if (options.mergeOnly !== true || localStorage.getItem(entry.key) === null) localStorage.setItem(entry.key, entry.value);
+        if (!mergeOnly || localStorage.getItem(entry.key) === null) localStorage.setItem(entry.key, entry.value);
       }
     }
     const savedAt = typeof options.savedAt === "string" && Number.isFinite(Date.parse(options.savedAt)) ? options.savedAt : new Date().toISOString();
     localStorage.setItem(LAST_SYNC_KEY, savedAt);
-    if (options.mergeOnly === true) {
+    if (mergeOnly) {
       localStorage.setItem(DIRTY_KEY, String(Date.now()));
       localStorage.setItem(MERGE_PENDING_KEY, "true");
     } else {
@@ -548,6 +562,7 @@
     running: false,
     lastFingerprint: null,
     pendingFingerprint: null,
+    pendingMutationVersion: null,
     pendingAt: 0,
     lastAttemptAt: 0
   };
@@ -569,11 +584,80 @@
 
   const inspectCloudState = () => runSaveWorker("inspect", { profileStorage: exportProfileStorage() });
 
-  const markCloudSaveSynced = (savedAt) => {
+  const markCloudSaveSynced = (savedAt, clearDirty = true) => {
     const timestamp = typeof savedAt === "string" && Number.isFinite(Date.parse(savedAt)) ? savedAt : new Date().toISOString();
     localStorage.setItem(LAST_SYNC_KEY, timestamp);
-    localStorage.removeItem(DIRTY_KEY);
-    localStorage.removeItem(MERGE_PENDING_KEY);
+    if (clearDirty) {
+      localStorage.removeItem(DIRTY_KEY);
+      localStorage.removeItem(MERGE_PENDING_KEY);
+    }
+  };
+
+  const markLocalSaveDirty = () => {
+    mutationVersion += 1;
+    localStorage.setItem(DIRTY_KEY, String(Date.now()));
+    if (!autoSaveState.pendingFingerprint) autoSaveState.lastFingerprint = null;
+    if (cloudSyncResolved) window.setTimeout(() => { void scanForAutomaticSave(); }, 1400);
+  };
+
+  const installAutoSaveChangeHooks = () => {
+    if (hooksInstalled) return;
+    hooksInstalled = true;
+
+    if (typeof IDBObjectStore !== "undefined") {
+      ["put", "add", "delete", "clear"].forEach((methodName) => {
+        const original = IDBObjectStore.prototype[methodName];
+        if (typeof original !== "function" || original.__frivPlusWrapped) return;
+        const wrapped = function (...args) {
+          const request = original.apply(this, args);
+          try {
+            const transaction = this.transaction;
+            const name = transaction && transaction.db && transaction.db.name;
+            if (name && GAME_DATABASE_NAMES.has(name.toLowerCase()) &&
+                transaction.mode === "readwrite" && !watchedTransactions.has(transaction)) {
+              watchedTransactions.add(transaction);
+              transaction.addEventListener("complete", markLocalSaveDirty, { once: true });
+            }
+          } catch (error) {
+            console.warn("[FrivPlus Minecraft] Não foi possível observar uma gravação IndexedDB.", error);
+          }
+          return request;
+        };
+        Object.defineProperty(wrapped, "__frivPlusWrapped", { value: true });
+        IDBObjectStore.prototype[methodName] = wrapped;
+      });
+    }
+
+    if (typeof Storage !== "undefined") {
+      const prototype = Storage.prototype;
+      ["setItem", "removeItem"].forEach((methodName) => {
+        const original = prototype[methodName];
+        if (typeof original !== "function" || original.__frivPlusWrapped) return;
+        const wrapped = function (key, ...args) {
+          const result = original.call(this, key, ...args);
+          if (this === localStorage && typeof key === "string" &&
+              STORAGE_KEY_PATTERN.test(key) && !key.startsWith("frivplus:minecraft:")) {
+            markLocalSaveDirty();
+          }
+          return result;
+        };
+        Object.defineProperty(wrapped, "__frivPlusWrapped", { value: true });
+        prototype[methodName] = wrapped;
+      });
+      const originalClear = prototype.clear;
+      if (typeof originalClear === "function" && !originalClear.__frivPlusWrapped) {
+        const wrappedClear = function () {
+          const containsGameData = this === localStorage &&
+            Array.from({ length: this.length }, (_, index) => this.key(index))
+              .some((key) => key && STORAGE_KEY_PATTERN.test(key) && !key.startsWith("frivplus:minecraft:"));
+          const result = originalClear.call(this);
+          if (containsGameData) markLocalSaveDirty();
+          return result;
+        };
+        Object.defineProperty(wrappedClear, "__frivPlusWrapped", { value: true });
+        prototype.clear = wrappedClear;
+      }
+    }
   };
 
   const getAutoSaveFingerprint = async () => {
@@ -629,8 +713,10 @@
     if (autoSaveState.pendingFingerprint) return;
     if (Date.now() - autoSaveState.lastAttemptAt < 15000) return;
 
+    const snapshotMutationVersion = mutationVersion;
     const save = await exportSave();
     autoSaveState.pendingFingerprint = fingerprint;
+    autoSaveState.pendingMutationVersion = snapshotMutationVersion;
     autoSaveState.pendingAt = Date.now();
     autoSaveState.lastAttemptAt = Date.now();
 
@@ -641,8 +727,8 @@
         gameId: GAME_ID,
         requestId: `minecraft-auto-${Date.now()}`,
         fingerprint,
-        slotName: save.slotName || "Principal",
-        saveData: save.saveData
+        slotName: save.slotName || "Mundos e perfil",
+        saveFile: save.saveFile
       }, getParentOrigin());
     }
   };
@@ -667,6 +753,7 @@
 
   const startAutoSaveMonitor = () => {
     if (autoSaveState.timer) return;
+    installAutoSaveChangeHooks();
     window.setTimeout(scanForAutomaticSave, 6000);
     autoSaveState.timer = window.setInterval(scanForAutomaticSave, AUTO_SAVE_INTERVAL_MS);
   };
@@ -752,10 +839,18 @@
     if (message.type === "frivplus:auto-save-ack" && message.gameId === GAME_ID) {
       if (message.fingerprint === autoSaveState.pendingFingerprint) {
         if (message.success === true) {
-          autoSaveState.lastFingerprint = autoSaveState.pendingFingerprint;
-          markCloudSaveSynced(message.savedAt);
+          if (mutationVersion === autoSaveState.pendingMutationVersion) {
+            autoSaveState.lastFingerprint = autoSaveState.pendingFingerprint;
+            markCloudSaveSynced(message.savedAt);
+          } else {
+            autoSaveState.lastFingerprint = null;
+            markCloudSaveSynced(message.savedAt, false);
+            localStorage.setItem(DIRTY_KEY, String(Date.now()));
+            window.setTimeout(scanForAutomaticSave, 1600);
+          }
         }
         autoSaveState.pendingFingerprint = null;
+        autoSaveState.pendingMutationVersion = null;
         autoSaveState.pendingAt = 0;
       }
       return;
@@ -783,7 +878,14 @@
     }
 
     if (message.type === "frivplus:save-complete" && message.gameId === GAME_ID) {
-      markCloudSaveSynced(message.savedAt);
+      const sameSnapshot = Number.isSafeInteger(message.mutationVersion) &&
+        message.mutationVersion === mutationVersion;
+      markCloudSaveSynced(message.savedAt, sameSnapshot);
+      if (!sameSnapshot) {
+        autoSaveState.lastFingerprint = null;
+        localStorage.setItem(DIRTY_KEY, String(Date.now()));
+        window.setTimeout(scanForAutomaticSave, 1600);
+      }
       return;
     }
 
@@ -794,8 +896,9 @@
           type: "frivplus:save-response",
           gameId: GAME_ID,
           requestId: message.requestId,
-          saveData: exported.saveData,
-          slotName: exported.slotName
+          saveFile: exported.saveFile,
+          slotName: exported.slotName,
+          mutationVersion: exported.mutationVersion
         }, event.origin);
       } catch (error) {
         event.source.postMessage({
