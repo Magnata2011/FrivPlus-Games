@@ -247,18 +247,27 @@
             return parts;
         }
         async function normalizeHollowKnightTimestamps() {
-            if (!indexedDB || typeof indexedDB.databases !== "function") return;
-            const databases = await indexedDB.databases();
-            if (!databases.some(db => db.name === "/idbfs")) return;
+            if (!window.indexedDB) return;
 
+            // Schema compatível com o IDBFS do Emscripten usado nesta build.
             await new Promise((resolve, reject) => {
-                const request = indexedDB.open("/idbfs");
+                const request = indexedDB.open("/idbfs", 21);
+                request.onupgradeneeded = () => {
+                    const db = request.result;
+                    const tx = request.transaction;
+                    const store = db.objectStoreNames.contains("FILE_DATA")
+                        ? tx.objectStore("FILE_DATA")
+                        : db.createObjectStore("FILE_DATA");
+                    if (!store.indexNames.contains("timestamp")) {
+                        store.createIndex("timestamp", "timestamp", { unique: false });
+                    }
+                };
                 request.onerror = () => reject(request.error || new Error("Não foi possível abrir /idbfs."));
                 request.onsuccess = () => {
                     const db = request.result;
                     if (!db.objectStoreNames.contains("FILE_DATA")) {
                         db.close();
-                        resolve();
+                        reject(new Error("O banco /idbfs não contém FILE_DATA."));
                         return;
                     }
 
@@ -410,7 +419,7 @@
 (function () {
   'use strict';
   var GAME_ID='hollow-knight', FORMAT='frivplus-hollow-knight-idbfs', VERSION=1;
-  var STORE='FILE_DATA', DB_NAME='/idbfs';
+  var STORE='FILE_DATA', DB_NAME='/idbfs', DB_VERSION=21;
   function toBase64(bytes) {
     var out='';
     for(var i=0;i<bytes.length;i+=0x8000) out+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
@@ -423,10 +432,15 @@
   }
   function openSaveDB() {
     return new Promise(function(resolve,reject){
-      var req=indexedDB.open(DB_NAME);
+      // Mesma versão e estrutura usadas pelo IDBFS nesta build do Unity.
+      var req=indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded=function(){
-        var db=req.result;
-        if(!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+        var db=req.result, tx=req.transaction;
+        var store=db.objectStoreNames.contains(STORE)
+          ? tx.objectStore(STORE)
+          : db.createObjectStore(STORE);
+        if(!store.indexNames.contains('timestamp'))
+          store.createIndex('timestamp','timestamp',{unique:false});
       };
       req.onsuccess=function(){
         var db=req.result;
@@ -556,14 +570,18 @@
         throw new Error('O salvamento não contém os arquivos principais do Hollow Knight.');
       // O caminho de persistência do Unity é estável para esta build.
       // Saves antigos (sem root) usam o diretório conhecido deste port.
-      var root=typeof data.root==='string'&&/^\/[A-Za-z0-9_-]{1,128}\/$/.test(data.root)
+      // O root exportado é um caminho absoluto do IDBFS: /idbfs/<slot>/.
+      var root=typeof data.root==='string'&&/^\/idbfs\/[A-Za-z0-9_-]{1,128}\/$/.test(data.root)
         ? data.root : null;
       var db=await openSaveDB();
       try {
         var snapshot=await readSnapshot(db);
         if(!root){
-          try { root=findSaveRoot(snapshot.keys,snapshot.values); }
-          catch(_){ root='/24ff6bc1922ab38a87f455c253fdc826/'; }
+          try {
+            root=findSaveRoot(snapshot.keys,snapshot.values);
+          } catch(_) {
+            throw new Error('Este backup antigo não informa o caminho original do slot e não existe um slot atual para identificar o destino. Exporte novamente o save de origem usando a versão atual do FrivPlus.');
+          }
         }
         await new Promise(function(resolve,reject){
           var tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE);
