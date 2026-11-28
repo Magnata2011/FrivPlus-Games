@@ -246,11 +246,65 @@
             }
             return parts;
         }
+        async function normalizeHollowKnightTimestamps() {
+            if (!indexedDB || typeof indexedDB.databases !== "function") return;
+            const databases = await indexedDB.databases();
+            if (!databases.some(db => db.name === "/idbfs")) return;
+
+            await new Promise((resolve, reject) => {
+                const request = indexedDB.open("/idbfs");
+                request.onerror = () => reject(request.error || new Error("Não foi possível abrir /idbfs."));
+                request.onsuccess = () => {
+                    const db = request.result;
+                    if (!db.objectStoreNames.contains("FILE_DATA")) {
+                        db.close();
+                        resolve();
+                        return;
+                    }
+
+                    const tx = db.transaction("FILE_DATA", "readwrite");
+                    const store = tx.objectStore("FILE_DATA");
+                    const cursorRequest = store.openCursor();
+
+                    cursorRequest.onsuccess = () => {
+                        const cursor = cursorRequest.result;
+                        if (!cursor) return;
+                        const record = cursor.value;
+                        if (record && record.timestamp != null && !(record.timestamp instanceof Date)) {
+                            const timestamp = Number(record.timestamp);
+                            record.timestamp = new Date(Number.isFinite(timestamp) ? timestamp : Date.now());
+                            cursor.update(record);
+                        }
+                        cursor.continue();
+                    };
+
+                    tx.oncomplete = () => {
+                        db.close();
+                        resolve();
+                    };
+                    tx.onerror = () => {
+                        const error = tx.error;
+                        db.close();
+                        reject(error || new Error("Falha ao normalizar os timestamps dos saves."));
+                    };
+                    tx.onabort = () => {
+                        const error = tx.error;
+                        db.close();
+                        reject(error || new Error("A normalização dos saves foi cancelada."));
+                    };
+                };
+            });
+        }
+
         (async () => {
             const [dataUrl, wasmurl] = await Promise.all([
                 mergeFiles(getParts("Build/Glitches HK.data", 1, 44), "Glitches HK.data"),
                 mergeFiles(getParts("Build/Glitches HK.wasm", 1, 3), "Glitches HK.wasm"),
             ]);
+
+            // O IDBFS do Unity espera timestamps como Date antes da reconciliação.
+            await normalizeHollowKnightTimestamps();
+
             var buildUrl = "Build";
             var loaderUrl = buildUrl + "/Glitches HK.loader.js";
             var config = {
