@@ -1,43 +1,39 @@
-# Minecraft 1.20.6 — preparação FrivPlus
+# Minecraft 1.20.6 — integração FrivPlus
 
-## O que foi alterado
+## Salvamento local e sincronização na nuvem
 
-- O `index.html` agora contém o cliente completo. Não precisa mais buscar `part1`, `part2` e `part3` pelo jsDelivr.
-- A origem do banco de mundos continua sendo `worlds`, para não trocar o nome usado pelo cliente e evitar quebrar salvamentos locais existentes no mesmo domínio.
-- O jogo continua usando o armazenamento nativo do navegador: mundos no IndexedDB e dados de perfil/configuração nas chaves locais usadas pelo cliente.
-- Foi adicionado o painel **Progresso**, com exportação e restauração de backups.
-- O backup inclui os bancos IndexedDB conhecidos do cliente (`worlds` e bancos de resource packs, quando existirem) e as chaves de `localStorage` cujos nomes identificam Eaglercraft/Minecraft.
-- O cliente solicita ao navegador armazenamento persistente quando a API está disponível. O navegador ainda pode recusar a solicitação ou aplicar suas próprias políticas.
-- O painel pode ser aberto pelo botão **Progresso** ou pelo atalho `Ctrl+Shift+S`.
+O cliente mantém o formato nativo do EaglercraftX: mundos no IndexedDB (`worlds`) e dados de perfil/configuração nas chaves locais do jogo. Não é criado um banco paralelo para os mundos.
 
-## Como usar
+Dentro do FrivPlus, o adaptador integra o jogo ao sistema de salvamentos da conta:
+- detecta alterações no armazenamento e agenda checkpoints automáticos;
+- cria snapshots versionados dos bancos de mundos e dos dados de perfil;
+- compacta e restaura snapshots em um Web Worker, fora da thread principal;
+- usa o player FrivPlus para transferir snapshots pela API autenticada e pelo bucket privado `game-saves`;
+- permite recuperar os mundos vinculados à conta em outro navegador/dispositivo.
 
-1. Hospede a pasta inteira no mesmo local, mantendo `index.html` e `frivplus-save-manager.js` juntos.
-2. Entre no jogo e crie/abra o mundo normalmente. O cliente mantém seus salvamentos locais pelo IndexedDB.
-3. Abra **Progresso → Exportar backup** para baixar um arquivo `.backup.json.gz`.
-4. Em outro navegador/dispositivo, abra o mesmo jogo e use **Progresso → Importar backup**. Depois da restauração, recarregue o jogo.
+O formato da nuvem é `frivplus-minecraft-cloud` e contém um backup `frivplus-minecraft-backup` compactado. Dados binários e estruturas suportadas pelo IndexedDB (ArrayBuffer, typed arrays, Blob, Date, Map, Set, BigInt e valores indefinidos) são codificados com marcadores de tipo.
 
-A restauração substitui os registros dos bancos incluídos no backup. Faça um backup do estado atual antes de restaurar. O importador valida o formato e a estrutura do banco antes de gravar; não tenta forçar uma migração quando a estrutura não corresponde.
+## Como a sincronização funciona
 
-## Sincronização com a conta FrivPlus
+1. Entre na sua conta FrivPlus e abra o Minecraft pelo catálogo.
+2. O player compara os dados locais com o último salvamento da conta.
+3. Quando ainda não existe salvamento na nuvem, o progresso local é enviado.
+4. Alterações posteriores geram checkpoints automáticos.
+5. Em outro dispositivo, o player baixa o snapshot e o worker restaura os dados antes de liberar a sincronização automática.
 
-O gerenciador agora implementa diretamente o adaptador padrão `window.frivPlusSaveAdapter` usado pelo player do FrivPlus. Não há chaves Supabase, tokens ou `service_role` dentro do Minecraft.
+Quando existem mundos locais e um snapshot da nuvem sem um histórico de sincronização em comum, a restauração usa mesclagem conservadora: os registros existentes no dispositivo são preservados e registros ausentes são importados da nuvem. O resultado combinado é então enviado à conta. Quando não existem dados locais, ou quando a nuvem é mais recente sem alterações locais pendentes, a cópia da conta é restaurada normalmente.
 
-O fluxo é:
+A compactação, descompactação, serialização e gravação da sincronização em nuvem rodam em `frivplus-save-worker.js`, reduzindo o trabalho pesado na thread principal. O download e a gravação no armazenamento do navegador ainda dependem da rede e do dispositivo.
 
-1. O jogo mantém os mundos no IndexedDB e as configurações/perfis relevantes no `localStorage`.
-2. Em um checkpoint automático ou ao clicar em **Salvar progresso**, o adaptador exporta esses dados, compacta o snapshot com gzip quando o navegador oferece `CompressionStream` e o empacota em um objeto JSON compatível com `game_saves`.
-3. O player do FrivPlus envia o arquivo para o bucket privado `game-saves` usando a infraestrutura já existente, incluindo upload resumível para arquivos maiores.
-4. Ao restaurar um salvamento da conta, o player baixa o snapshot e envia uma mensagem `frivplus:restore-request`; o próprio gerenciador descompacta, valida e restaura os bancos do Minecraft.
-5. O monitor automático usa um fingerprint leve do armazenamento para detectar mudanças sem reconstruir o backup completo a cada intervalo. O backup completo só é exportado quando detecta uma mudança.
+## Backup manual
 
-A ponte só responde quando o evento vem do player pai confiável: a produção `https://frivplus.vercel.app` ou previews Vercel cujo hostname comece com `frivplus-` e termine com `-magnata9.vercel.app`. O protocolo padrão usa `frivplus:save-request`, `frivplus:save-response`, `frivplus:restore-request`, `frivplus:restore-response` e `frivplus:auto-save`.
+O painel **Progresso** continua disponível pelo botão do jogo ou pelo atalho `Ctrl+Shift+S`. Ele permite exportar um arquivo local compactado e importar um backup. A importação manual pede confirmação e substitui os registros dos bancos presentes no arquivo.
 
-O armazenamento de nuvem continua com limite de 100 MiB por arquivo. O adaptador não afirma sucesso silencioso: erros de exportação, restauração ou sincronização são devolvidos ao player para que o usuário veja o estado real.
+## Limites e compatibilidade
 
-## Limites conhecidos
-
-- Os salvamentos locais continuam vinculados à origem do jogo e ao perfil do navegador. Apagar os dados do site, limpar os dados do navegador ou usar outro domínio pode fazer os mundos locais não aparecerem; use backups para transferir os dados.
-- A sincronização vinculada à conta FrivPlus ainda depende da implementação do receptor no site principal. Esta pasta prepara o cliente e o protocolo, mas não afirma que a nuvem já está conectada.
-- O multiplayer continua dependendo dos relays/servidores configurados no cliente e de conexão com a internet.
-- O cliente WASM-GC requer um navegador compatível com os recursos WASM-GC/JSPI exigidos por esta compilação.
+- Cada conta mantém um salvamento principal do Minecraft no bucket privado `game-saves`.
+- O limite atual é 100 MiB por arquivo. Mundos muito grandes podem exceder esse limite mesmo depois da compactação; o envio é recusado sem truncar dados.
+- A sincronização automática exige abrir o jogo pelo FrivPlus com sessão autenticada.
+- A nuvem é uma cópia sincronizada da conta. O Minecraft continua usando IndexedDB/localStorage no navegador para abrir o jogo.
+- O IndexedDB é isolado por origem. Mantenha estável a origem de hospedagem do Minecraft para preservar os mundos locais existentes.
+- Nenhuma chave secreta do Supabase é incluída no cliente ou no repositório de jogos.

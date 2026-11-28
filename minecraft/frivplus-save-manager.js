@@ -11,6 +11,13 @@
   const GAME_DATABASE_NAMES = new Set(["worlds", "resourcepacks", "resource_packs"]);
   const STORAGE_KEY_PATTERN = /(?:eaglercraft|minecraft)/i;
   const TRUSTED_PARENT_ORIGINS = new Set(["https://frivplus.vercel.app"]);
+  const LAST_SYNC_KEY = "frivplus:minecraft:last-synced-at";
+  const DIRTY_KEY = "frivplus:minecraft:dirty-at";
+  const MERGE_PENDING_KEY = "frivplus:minecraft:merge-pending";
+  let cloudSyncResolved = false;
+  let saveWorker = null;
+  let workerRequestSequence = 0;
+  const workerRequests = new Map();
 
   const statusNode = document.getElementById("fp-save-status");
   const storageNode = document.getElementById("fp-storage-status");
@@ -238,7 +245,7 @@
     const entries = [];
     for (let index = 0; index < localStorage.length; index += 1) {
       const key = localStorage.key(index);
-      if (key && STORAGE_KEY_PATTERN.test(key)) entries.push({ key, value: localStorage.getItem(key) });
+      if (key && STORAGE_KEY_PATTERN.test(key) && !key.startsWith("frivplus:minecraft:")) entries.push({ key, value: localStorage.getItem(key) });
     }
     return entries;
   };
@@ -275,26 +282,41 @@
     return { backup, blob, filename: `frivplus-minecraft-1.20.6-${date}.backup.${extension}` };
   };
 
-  const createCloudSaveData = async () => {
-    const backup = await createBackupObject();
-    const json = JSON.stringify(backup);
-    const { blob } = await compressJson(json);
-    const compressedBytes = new Uint8Array(await blob.arrayBuffer());
-    const data = bytesToBase64(compressedBytes);
-    const cloudSave = {
-      gameId: GAME_ID,
-      format: CLOUD_FORMAT,
-      version: CLOUD_VERSION,
-      encoding: typeof CompressionStream === "undefined" ? "json-base64" : "gzip-base64",
-      createdAt: backup.createdAt,
-      data
-    };
+  const createSaveWorker = () => {
+    if (saveWorker) return saveWorker;
+    saveWorker = new Worker(new URL("frivplus-save-worker.js", document.baseURI), { name: "FrivPlus Minecraft saves" });
+    saveWorker.addEventListener("message", (event) => {
+      const message = event.data;
+      if (!message || typeof message.id !== "string") return;
+      const pending = workerRequests.get(message.id);
+      if (!pending) return;
+      workerRequests.delete(message.id);
+      if (message.success) pending.resolve(message.result);
+      else pending.reject(new Error(message.error || "Falha ao processar o salvamento Minecraft."));
+    });
+    saveWorker.addEventListener("error", (event) => {
+      const error = new Error(event.message || "O worker de salvamento Minecraft falhou.");
+      for (const pending of workerRequests.values()) pending.reject(error);
+      workerRequests.clear();
+      saveWorker = null;
+    });
+    return saveWorker;
+  };
 
-    const serialized = JSON.stringify(cloudSave);
-    if (new Blob([serialized], { type: "application/json" }).size > MAX_CLOUD_JSON_BYTES) {
+  const runSaveWorker = (action, payload = {}, transfer = []) => new Promise((resolve, reject) => {
+    const id = "mc-" + (++workerRequestSequence) + "-" + Date.now();
+    workerRequests.set(id, { resolve, reject });
+    try { createSaveWorker().postMessage({ id, action, ...payload }, transfer); }
+    catch (error) { workerRequests.delete(id); reject(error); }
+  });
+
+  const createCloudSaveData = async () => {
+    const result = await runSaveWorker("export", { profileStorage: exportProfileStorage() });
+    const cloudSave = result && result.saveData;
+    if (!cloudSave || typeof cloudSave.data !== "string") throw new Error("O worker não retornou um salvamento válido do Minecraft.");
+    if (new Blob([JSON.stringify(cloudSave)], { type: "application/json" }).size > MAX_CLOUD_JSON_BYTES) {
       throw new Error("O salvamento do Minecraft ultrapassa o limite atual de 100 MB da nuvem.");
     }
-
     return cloudSave;
   };
 
@@ -333,9 +355,27 @@
     slotName: "Principal"
   });
 
-  const importSave = async (saveData) => {
-    const backup = await decodeCloudSaveData(saveData);
-    return restoreBackup(backup);
+  const importSave = async (saveData, options = {}) => {
+    const payload = saveData instanceof ArrayBuffer ? { buffer: saveData } : { saveData };
+    const transfer = saveData instanceof ArrayBuffer ? [saveData] : [];
+    const result = await runSaveWorker("restore", { ...payload, mergeOnly: options.mergeOnly === true }, transfer);
+    if (Array.isArray(result.profileStorage)) {
+      for (const entry of result.profileStorage) {
+        if (!entry || typeof entry.key !== "string" || !STORAGE_KEY_PATTERN.test(entry.key) ||
+            entry.key.startsWith("frivplus:minecraft:") || typeof entry.value !== "string") continue;
+        if (options.mergeOnly !== true || localStorage.getItem(entry.key) === null) localStorage.setItem(entry.key, entry.value);
+      }
+    }
+    const savedAt = typeof options.savedAt === "string" && Number.isFinite(Date.parse(options.savedAt)) ? options.savedAt : new Date().toISOString();
+    localStorage.setItem(LAST_SYNC_KEY, savedAt);
+    if (options.mergeOnly === true) {
+      localStorage.setItem(DIRTY_KEY, String(Date.now()));
+      localStorage.setItem(MERGE_PENDING_KEY, "true");
+    } else {
+      localStorage.removeItem(DIRTY_KEY);
+      localStorage.removeItem(MERGE_PENDING_KEY);
+    }
+    return result;
   };
 
   const downloadBackup = async () => {
@@ -521,6 +561,21 @@
     return (hash >>> 0).toString(16);
   };
 
+  const getCloudMarkerState = () => ({
+    lastSyncedAt: localStorage.getItem(LAST_SYNC_KEY),
+    localDirtyAt: localStorage.getItem(DIRTY_KEY),
+    mergePending: localStorage.getItem(MERGE_PENDING_KEY) === "true"
+  });
+
+  const inspectCloudState = () => runSaveWorker("inspect", { profileStorage: exportProfileStorage() });
+
+  const markCloudSaveSynced = (savedAt) => {
+    const timestamp = typeof savedAt === "string" && Number.isFinite(Date.parse(savedAt)) ? savedAt : new Date().toISOString();
+    localStorage.setItem(LAST_SYNC_KEY, timestamp);
+    localStorage.removeItem(DIRTY_KEY);
+    localStorage.removeItem(MERGE_PENDING_KEY);
+  };
+
   const getAutoSaveFingerprint = async () => {
     const databases = await getDatabaseNames();
     const parts = [];
@@ -550,7 +605,7 @@
     const profileSignature = [];
     for (let index = 0; index < localStorage.length; index += 1) {
       const key = localStorage.key(index);
-      if (key && STORAGE_KEY_PATTERN.test(key)) {
+      if (key && STORAGE_KEY_PATTERN.test(key) && !key.startsWith("frivplus:minecraft:")) {
         profileSignature.push(`${key}:${localStorage.getItem(key) || ""}`);
       }
     }
@@ -564,9 +619,10 @@
 
   const getParentOrigin = () => {
     try {
-      if (document.referrer) return new URL(document.referrer).origin;
-    } catch (_) {}
-    return "*";
+      if (!document.referrer) return null;
+      const origin = new URL(document.referrer).origin;
+      return isTrustedParentOrigin(origin) ? origin : null;
+    } catch (_) { return null; }
   };
 
   const postAutoSave = async (fingerprint) => {
@@ -578,7 +634,8 @@
     autoSaveState.pendingAt = Date.now();
     autoSaveState.lastAttemptAt = Date.now();
 
-    if (window.parent && window.parent !== window) {
+    const parentOrigin = getParentOrigin();
+    if (parentOrigin && window.parent && window.parent !== window) {
       window.parent.postMessage({
         type: "frivplus:auto-save",
         gameId: GAME_ID,
@@ -591,11 +648,12 @@
   };
 
   const scanForAutomaticSave = async () => {
-    if (autoSaveState.running || autoSaveState.pendingFingerprint) return;
+    if (!cloudSyncResolved || autoSaveState.running || autoSaveState.pendingFingerprint) return;
     autoSaveState.running = true;
     try {
       const fingerprint = await getAutoSaveFingerprint();
       if (fingerprint === autoSaveState.lastFingerprint) return;
+      if (!localStorage.getItem(DIRTY_KEY)) localStorage.setItem(DIRTY_KEY, String(Date.now()));
       await postAutoSave(fingerprint);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -693,10 +751,39 @@
 
     if (message.type === "frivplus:auto-save-ack" && message.gameId === GAME_ID) {
       if (message.fingerprint === autoSaveState.pendingFingerprint) {
-        if (message.success === true) autoSaveState.lastFingerprint = autoSaveState.pendingFingerprint;
+        if (message.success === true) {
+          autoSaveState.lastFingerprint = autoSaveState.pendingFingerprint;
+          markCloudSaveSynced(message.savedAt);
+        }
         autoSaveState.pendingFingerprint = null;
         autoSaveState.pendingAt = 0;
       }
+      return;
+    }
+
+    if (message.type === "frivplus:cloud-sync-check" && message.gameId === GAME_ID) {
+      try {
+        const local = await inspectCloudState();
+        event.source.postMessage({ type: "frivplus:cloud-sync-status", gameId: GAME_ID, requestId: message.requestId, ...local, ...getCloudMarkerState() }, event.origin);
+      } catch (error) {
+        event.source.postMessage({
+          type: "frivplus:cloud-sync-status", gameId: GAME_ID, requestId: message.requestId,
+          success: false, error: error instanceof Error ? error.message : "Não foi possível verificar os dados locais."
+        }, event.origin);
+      }
+      return;
+    }
+
+    if (message.type === "frivplus:cloud-sync-resolved" && message.gameId === GAME_ID) {
+      cloudSyncResolved = true;
+      try {
+        autoSaveState.lastFingerprint = localStorage.getItem(MERGE_PENDING_KEY) === "true" ? null : await getAutoSaveFingerprint();
+      } catch (_) {}
+      return;
+    }
+
+    if (message.type === "frivplus:save-complete" && message.gameId === GAME_ID) {
+      markCloudSaveSynced(message.savedAt);
       return;
     }
 
@@ -723,13 +810,20 @@
 
     if (message.type === "frivplus:restore-request" && message.gameId === GAME_ID) {
       try {
-        await importSave(message.saveData);
+        const incoming = message.saveBuffer instanceof ArrayBuffer ? message.saveBuffer : message.saveData;
+        const restored = await importSave(incoming, {
+          mergeOnly: message.mergeOnly === true,
+          savedAt: typeof message.savedAt === "string" ? message.savedAt : null
+        });
         event.source.postMessage({
           type: "frivplus:restore-response",
           gameId: GAME_ID,
           requestId: message.requestId,
-          success: true
+          success: true,
+          fileCount: restored && restored.recordCount,
+          reloadRequired: true
         }, event.origin);
+        setTimeout(() => window.location.reload(), 650);
       } catch (error) {
         event.source.postMessage({
           type: "frivplus:restore-response",
