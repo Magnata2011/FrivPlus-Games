@@ -68,6 +68,11 @@
       }
   
       mergeFiles(getParts("game.unx", 1, 5)).then(async url => {
+          // Wait for the save adapter to recover a legacy localStorage backup
+          // before runner.js mounts and imports the IDBFS save database.
+          if (window.frivPlusUndertaleReady) {
+              await window.frivPlusUndertaleReady;
+          }
           window.gameUnxUrl = url;
   
           const originalFetch = window.fetch;
