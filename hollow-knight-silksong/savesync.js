@@ -290,9 +290,10 @@
     return new Promise(function (resolve, reject) {
       var request;
       try {
-        request = info.version
-          ? window.indexedDB.open(info.name, info.version)
-          : window.indexedDB.open(info.name);
+        // Open the current schema when it exists. If this is a brand-new
+        // browser profile, create the minimal IDBFS store at version 1; Unity
+        // can perform its own normal upgrade when it boots.
+        request = window.indexedDB.open(info.name);
       } catch (error) { reject(error); return; }
 
       request.onupgradeneeded = function (event) {
