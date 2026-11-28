@@ -680,7 +680,7 @@
             } else {
               return;
             }
-            var cleanKey = key.replace(/^\\/_savedata\\//, '');
+            var cleanKey = key.replace(/^\/_savedata\//, '');
             if (!cleanKey || cleanKey.includes('..')) return;
             zip.file(cleanKey, rawText);
             count++;
@@ -718,7 +718,7 @@
           var entries = [];
           zip.forEach(function (relativePath, entry) {
             if (entry.dir) return;
-            var normalized = relativePath.replace(/\\\\/g, '/').replace(/^\\/+/, '');
+            var normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
             if (!normalized || normalized.split('/').some(function (part) { return part === '..'; })) return;
             entries.push(entry.async('string').then(function (content) {
               var fullKey = '/_savedata/' + normalized;
