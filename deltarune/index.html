@@ -744,9 +744,11 @@
       async function readGameSaveFiles() {
         var runtime = getGameRuntime();
         var gxmfs = runtime && runtime.GXMFS;
-        if (runtime && runtime.oprt && runtime.oprt.gameStorage && gxmfs && typeof gxmfs.kk === 'function' && typeof gxmfs.nk === 'function') {
-          // Flush local filesystem changes to the connected cloud storage first.
-          if (typeof gxmfs.Ck === 'function') {
+        if (gxmfs && typeof gxmfs.kk === 'function' && typeof gxmfs.nk === 'function') {
+          // GXMFS exposes the mounted Emscripten filesystem helpers even when
+          // the game is using IDBFS instead of the platform gameStorage API.
+          // Only run remote reconciliation when that API is actually present.
+          if (runtime && runtime.oprt && runtime.oprt.gameStorage && typeof gxmfs.Ck === 'function') {
             await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
           }
           var listing = await gxmfsCall(gxmfs.kk, { jj: '/_savedata' });
