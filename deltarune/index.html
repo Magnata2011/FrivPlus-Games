@@ -696,7 +696,7 @@
             } else {
               return;
             }
-            var cleanKey = key.replace(/^\\/_savedata\\//, '').replace(/^\\/+/, '');
+            var cleanKey = key.replace(/^\/_savedata\//, '').replace(/^\/+/, '');
             if (!cleanKey || cleanKey.split('/').some(function (part) { return part === '..'; })) return;
             // Preserve the original bytes to avoid corrupting non-text save data.
             zip.file(cleanKey, bytes);
