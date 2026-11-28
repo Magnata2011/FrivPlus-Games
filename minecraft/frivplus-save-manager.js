@@ -699,6 +699,47 @@
       }
       return;
     }
+
+    if (message.type === "frivplus:save-request" && message.gameId === GAME_ID) {
+      try {
+        const exported = await exportSave();
+        event.source.postMessage({
+          type: "frivplus:save-response",
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          saveData: exported.saveData,
+          slotName: exported.slotName
+        }, event.origin);
+      } catch (error) {
+        event.source.postMessage({
+          type: "frivplus:save-response",
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          error: error instanceof Error ? error.message : "Falha ao exportar o progresso do Minecraft."
+        }, event.origin);
+      }
+      return;
+    }
+
+    if (message.type === "frivplus:restore-request" && message.gameId === GAME_ID) {
+      try {
+        await importSave(message.saveData);
+        event.source.postMessage({
+          type: "frivplus:restore-response",
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: true
+        }, event.origin);
+      } catch (error) {
+        event.source.postMessage({
+          type: "frivplus:restore-response",
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: false,
+          error: error instanceof Error ? error.message : "Falha ao restaurar o progresso do Minecraft."
+        }, event.origin);
+      }
+    }
   });
 
   // Bridge versioned with the FrivPlus host. It exposes backup transfer only to
