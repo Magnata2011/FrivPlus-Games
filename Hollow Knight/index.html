@@ -515,7 +515,7 @@
         throw new Error('O salvamento não contém os arquivos principais do Hollow Knight.');
       // O caminho de persistência do Unity é estável para esta build.
       // Saves antigos (sem root) usam o diretório conhecido deste port.
-      var root=typeof data.root==='string'&&/^\\/[A-Za-z0-9_-]{1,128}\\/$/.test(data.root)
+      var root=typeof data.root==='string'&&/^\/[A-Za-z0-9_-]{1,128}\/$/.test(data.root)
         ? data.root : null;
       var db=await openSaveDB();
       try {
