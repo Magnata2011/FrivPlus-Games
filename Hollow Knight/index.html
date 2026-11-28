@@ -362,6 +362,9 @@
                 createUnityInstance(canvas, config, (progress) => {
                     progressBarFull.style.width = 100 * progress + "%";
                 }).then((unityInstance) => {
+                    // Expose a instância apenas para diagnóstico do armazenamento do Unity.
+                    window.__hkUnityInstance = unityInstance;
+                    window.__hkUnityModule = unityInstance.Module;
                     loadingText.remove();
                     loadingBar.style.display = "none";
                     canvas.style.display = "block";
