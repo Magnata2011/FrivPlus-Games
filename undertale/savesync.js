@@ -399,6 +399,7 @@
 
   function createSaveData(records) {
     var files = [];
+    var hasSaveFile = false;
 
     records.forEach(function (record) {
       var key = normalizeSaveKey(record.key);
@@ -411,17 +412,20 @@
       var bytes = toUint8Array(contents);
       if (!bytes) return;
 
+      var mode = Number.isFinite(Number(value && value.mode))
+        ? Number(value.mode)
+        : 33206;
+      if (bytes.length > 0 && (mode & 0xF000) !== 0x4000) hasSaveFile = true;
+
       files.push({
         key: key,
         data: bytesToBase64(bytes),
         timestamp: timestampToNumber(value && value.timestamp),
-        mode: Number.isFinite(Number(value && value.mode))
-          ? Number(value.mode)
-          : 33206
+        mode: mode
       });
     });
 
-    if (!files.length) {
+    if (!files.length || !hasSaveFile) {
       throw new Error('O UNDERTALE ainda não possui arquivos de progresso salvos.');
     }
 
