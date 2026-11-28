@@ -670,9 +670,14 @@
           // Flush the game's Emscripten filesystem before reading its IndexedDB snapshot.
           var gameWindow = frame && frame.contentWindow;
           var gameFS = gameWindow && (gameWindow.FS || (gameWindow.Module && gameWindow.Module.FS));
-          if (gameFS && typeof gameFS.syncfs === 'function') {
+          var syncGameFS = gameFS && typeof gameFS.syncfs === 'function'
+            ? gameFS.syncfs.bind(gameFS)
+            : gameWindow && typeof gameWindow.Eb === 'function'
+              ? gameWindow.Eb.bind(gameWindow)
+              : null;
+          if (syncGameFS) {
             await new Promise(function (resolve, reject) {
-              gameFS.syncfs(false, function (error) {
+              syncGameFS(false, function (error) {
                 if (error) reject(error);
                 else resolve();
               });
