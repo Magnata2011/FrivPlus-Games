@@ -143,6 +143,7 @@ var loadingText = document.querySelector("#loading-text");
     try { Module.FS.mkdir("/saves"); } catch {}
     try { Module.FS.mount(Module.FS.filesystems.IDBFS, {}, "/saves"); } catch {}
     await new Promise(r => Module.FS.syncfs(true, r));
+    await window.__frivPlusPvzApplyPendingRestore(Module.FS);
 
     const c = document.getElementById("canvas");
     const resize = () => {
@@ -162,8 +163,188 @@ var loadingText = document.querySelector("#loading-text");
     addEventListener("pagehide", sync);
 
     Module.callMain([]);
+    window.__frivPlusPvzReady();
     loadingText.remove();
   })();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var GAME_ID = 'pvz';
+  var FORMAT = 'frivplus-pvz-idbfs';
+  var VERSION = 1;
+  var readyResolve;
+  var readyReject;
+  var readyPromise = new Promise(function (resolve, reject) {
+    readyResolve = resolve;
+    readyReject = reject;
+  });
+
+  function bytesToBase64(bytes) {
+    var binary = '';
+    var chunkSize = 0x8000;
+    for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(value) {
+    var binary = atob(value);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  function syncFilesystem(FS) {
+    return new Promise(function (resolve, reject) {
+      FS.syncfs(false, function (error) {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+  }
+
+  function collectFiles(FS, directory, output) {
+    FS.readdir(directory).forEach(function (name) {
+      if (name === '.' || name === '..') return;
+      var path = directory === '/' ? '/' + name : directory + '/' + name;
+      var stat = FS.stat(path);
+      if (FS.isDir(stat.mode)) collectFiles(FS, path, output);
+      else {
+        var bytes = FS.readFile(path);
+        if (bytes && bytes.length) {
+          output.push({ path: path.slice('/saves/'.length), data: bytesToBase64(bytes) });
+        }
+      }
+    });
+  }
+
+  function writeFiles(FS, files) {
+    files.forEach(function (file) {
+      if (!file || typeof file.path !== 'string' || !file.path ||
+          file.path.startsWith('/') || file.path.split('/').some(function (part) {
+            return !part || part === '.' || part === '..';
+          }) || typeof file.data !== 'string') {
+        throw new Error('O pacote de salvamento do Plants vs. Zombies contém um caminho inválido.');
+      }
+      var parts = file.path.split('/');
+      var directory = '/saves';
+      for (var i = 0; i < parts.length - 1; i++) {
+        directory += '/' + parts[i];
+        try { FS.mkdir(directory); } catch (error) {
+          if (!FS.analyzePath(directory).exists) throw error;
+        }
+      }
+      var bytes = base64ToBytes(file.data);
+      if (!bytes.length) throw new Error('Um arquivo de salvamento está vazio.');
+      FS.writeFile('/saves/' + file.path, bytes);
+    });
+  }
+
+  window.__frivPlusPvzApplyPendingRestore = async function (FS) {
+    var key = 'frivplus:' + GAME_ID + ':restore';
+    var pending = sessionStorage.getItem(key);
+    if (!pending) return;
+    var saveData;
+    try {
+      saveData = JSON.parse(pending);
+      if (!saveData || saveData.gameId !== GAME_ID || saveData.format !== FORMAT ||
+          saveData.version !== VERSION || !Array.isArray(saveData.files) || !saveData.files.length) {
+        throw new Error('Formato incompatível.');
+      }
+      writeFiles(FS, saveData.files);
+      await syncFilesystem(FS);
+      sessionStorage.removeItem(key);
+      console.info('FrivPlus: progresso do Plants vs. Zombies restaurado.');
+    } catch (error) {
+      throw new Error('Não foi possível aplicar o salvamento do Plants vs. Zombies: ' +
+        (error instanceof Error ? error.message : 'arquivo inválido'));
+    }
+  };
+
+  window.frivPlusSaveAdapter = {
+    exportSave: async function () {
+      await readyPromise;
+      var FS = Module.FS;
+      await syncFilesystem(FS);
+      var files = [];
+      collectFiles(FS, '/saves', files);
+      if (!files.length) {
+        throw new Error('O Plants vs. Zombies ainda não criou arquivos de progresso. Jogue até o primeiro salvamento automático e tente novamente.');
+      }
+      return {
+        gameId: GAME_ID,
+        format: FORMAT,
+        version: VERSION,
+        slotName: 'Principal',
+        files: files
+      };
+    },
+    importSave: async function (saveData) {
+      if (!saveData || saveData.gameId !== GAME_ID || saveData.format !== FORMAT ||
+          saveData.version !== VERSION || !Array.isArray(saveData.files) || !saveData.files.length) {
+        throw new Error('Este arquivo não é um salvamento compatível do Plants vs. Zombies.');
+      }
+      // O jogo carrega os dados de /saves durante a inicialização. O pacote é
+      // aplicado após o populate do IDBFS e antes de iniciar o jogo novamente.
+      sessionStorage.setItem('frivplus:' + GAME_ID + ':restore', JSON.stringify(saveData));
+      return { reloadRequired: true };
+    }
+  };
+
+  window.addEventListener('message', async function (event) {
+    if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+    var message = event.data;
+    if (message.gameId !== GAME_ID || typeof message.requestId !== 'string') return;
+
+    if (message.type === 'frivplus:save-request') {
+      try {
+        var saveData = await window.frivPlusSaveAdapter.exportSave();
+        window.parent.postMessage({
+          type: 'frivplus:save-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          slotName: 'Principal',
+          saveData: saveData
+        }, event.origin);
+      } catch (error) {
+        window.parent.postMessage({
+          type: 'frivplus:save-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          error: error instanceof Error ? error.message : 'Falha ao exportar o progresso do Plants vs. Zombies.'
+        }, event.origin);
+      }
+    }
+
+    if (message.type === 'frivplus:restore-request') {
+      try {
+        await window.frivPlusSaveAdapter.importSave(message.saveData);
+        window.parent.postMessage({
+          type: 'frivplus:restore-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: true
+        }, event.origin);
+        setTimeout(function () { window.location.reload(); }, 600);
+      } catch (error) {
+        window.parent.postMessage({
+          type: 'frivplus:restore-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: false,
+          error: error instanceof Error ? error.message : 'Falha ao restaurar o progresso do Plants vs. Zombies.'
+        }, event.origin);
+      }
+    }
+  });
+
+  window.__frivPlusPvzReady = function () { readyResolve(); };
+  window.__frivPlusPvzFailed = function (error) { readyReject(error); };
+})();
 </script>
 
 </body>
