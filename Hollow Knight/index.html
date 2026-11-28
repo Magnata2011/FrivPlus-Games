@@ -315,4 +315,122 @@
         })();
     </script>
 
+
+<script>
+(function () {
+  'use strict';
+  var GAME_ID='hollow-knight', FORMAT='frivplus-hollow-knight-idbfs', VERSION=1;
+  var STORE='FILE_DATA', ROOT='/idbfs/Stratus Dev Ports/Hollow Knight/';
+  function toBase64(bytes) {
+    var out='';
+    for(var i=0;i<bytes.length;i+=0x8000) out+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
+    return btoa(out);
+  }
+  function fromBase64(value) {
+    var raw=atob(value), bytes=new Uint8Array(raw.length);
+    for(var i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+    return bytes;
+  }
+  async function openSaveDB() {
+    if(!indexedDB.databases) throw new Error('Este navegador não permite localizar o armazenamento de saves do Hollow Knight.');
+    var list=await indexedDB.databases();
+    var found=list.find(function(x){return x.name && x.name.indexOf('EM_FS_')===0 && x.name.indexOf('/idbfs')!==-1;});
+    if(!found) throw new Error('O armazenamento do Hollow Knight ainda não foi criado. Inicie o jogo e crie um save primeiro.');
+    return new Promise(function(resolve,reject){
+      var req=indexedDB.open(found.name);
+      req.onsuccess=function(){
+        var db=req.result;
+        if(!db.objectStoreNames.contains(STORE)){db.close();reject(new Error('Formato inesperado no banco de saves do Hollow Knight.'));return;}
+        resolve(db);
+      };
+      req.onerror=function(){reject(req.error);};
+    });
+  }
+  async function readFiles() {
+    var db=await openSaveDB();
+    try {
+      return await new Promise(function(resolve,reject){
+        var tx=db.transaction(STORE,'readonly'), store=tx.objectStore(STORE);
+        var keys=store.getAllKeys(), values=store.getAll();
+        tx.oncomplete=function(){
+          var files=[];
+          for(var i=0;i<keys.result.length;i++){
+            var key=keys.result[i], value=values.result[i];
+            if(typeof key!=='string'||key.indexOf(ROOT)!==0||!value||!value.contents) continue;
+            var bytes=value.contents instanceof ArrayBuffer?new Uint8Array(value.contents):
+              value.contents instanceof Uint8Array?value.contents:null;
+            if(!bytes||!bytes.length) continue;
+            files.push({path:key.slice(ROOT.length),timestamp:Number(value.timestamp)||Date.now(),
+              mode:Number(value.mode)||33206,data:toBase64(bytes)});
+          }
+          resolve(files);
+        };
+        tx.onerror=function(){reject(tx.error);};
+        tx.onabort=function(){reject(tx.error||new Error('Falha ao ler os saves.'));};
+      });
+    } finally { db.close(); }
+  }
+  window.frivPlusSaveAdapter={
+    exportSave:async function(){
+      var files=await readFiles();
+      if(!files.length) throw new Error('O Hollow Knight ainda não possui arquivos de progresso. Crie um slot dentro do jogo primeiro.');
+      return {gameId:GAME_ID,format:FORMAT,version:VERSION,encoding:'base64',storage:'unity-idbfs',files:files};
+    },
+    importSave:async function(data){
+      if(!data||data.gameId!==GAME_ID||data.format!==FORMAT||data.version!==VERSION||
+        data.encoding!=='base64'||data.storage!=='unity-idbfs'||!Array.isArray(data.files)||!data.files.length)
+        throw new Error('Este arquivo não é um salvamento compatível do Hollow Knight.');
+      var prepared=data.files.map(function(file){
+        if(!file||typeof file.path!=='string'||!file.path||file.path.indexOf('/')!==-1||
+          file.path==='.'||file.path==='..'||typeof file.data!=='string')
+          throw new Error('O arquivo de salvamento contém um caminho inválido.');
+        var bytes=fromBase64(file.data);
+        if(!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
+        return {key:ROOT+file.path,value:{timestamp:Number(file.timestamp)||Date.now(),
+          mode:Number(file.mode)||33206,contents:bytes.buffer}};
+      });
+      var db=await openSaveDB();
+      try {
+        await new Promise(function(resolve,reject){
+          var tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE), keys=store.getAllKeys();
+          keys.onsuccess=function(){
+            keys.result.forEach(function(key){if(typeof key==='string'&&key.indexOf(ROOT)===0) store.delete(key);});
+            prepared.forEach(function(file){store.put(file.value,file.key);});
+          };
+          tx.oncomplete=resolve;
+          tx.onerror=function(){reject(tx.error);};
+          tx.onabort=function(){reject(tx.error||new Error('Falha ao gravar os saves.'));};
+        });
+      } finally { db.close(); }
+      return {reloadRequired:true};
+    }
+  };
+  window.addEventListener('message',async function(event){
+    if(event.source!==window.parent||!event.data||typeof event.data!=='object') return;
+    var msg=event.data;
+    if(msg.gameId!==GAME_ID||typeof msg.requestId!=='string') return;
+    if(msg.type==='frivplus:save-request'){
+      try {
+        var saveData=await window.frivPlusSaveAdapter.exportSave();
+        window.parent.postMessage({type:'frivplus:save-response',gameId:GAME_ID,
+          requestId:msg.requestId,slotName:'Principal',saveData:saveData},event.origin);
+      } catch(error) {
+        window.parent.postMessage({type:'frivplus:save-response',gameId:GAME_ID,
+          requestId:msg.requestId,error:error instanceof Error?error.message:'Falha ao exportar o Hollow Knight.'},event.origin);
+      }
+    } else if(msg.type==='frivplus:restore-request'){
+      try {
+        await window.frivPlusSaveAdapter.importSave(msg.saveData);
+        window.parent.postMessage({type:'frivplus:restore-response',gameId:GAME_ID,
+          requestId:msg.requestId,success:true},event.origin);
+        setTimeout(function(){window.location.reload();},700);
+      } catch(error) {
+        window.parent.postMessage({type:'frivplus:restore-response',gameId:GAME_ID,
+          requestId:msg.requestId,success:false,error:error instanceof Error?error.message:'Falha ao restaurar o Hollow Knight.'},event.origin);
+      }
+    }
+  });
+})();
+</script>
+
 </html>
