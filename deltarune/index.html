@@ -390,7 +390,7 @@
               if (!fullKey.startsWith('/_savedata/')) {
                 fullKey = '/_savedata/' + fullKey;
               }
-              return setSaveItem(fullKey, content);
+              return writeGameSaveFile(fullKey, content);
             });
             promises.push(p);
           }
@@ -721,6 +721,70 @@
         return btoa(binary);
       }
 
+      // Deltarune uses GXMFS when the FrivPlus runtime provides gameStorage.
+      // In that mode saves live in the runtime's mounted filesystem and are
+      // synchronized through gameStorage, not the IDBFS database.
+      function getGameRuntime() {
+        return frame && frame.contentWindow ? frame.contentWindow : null;
+      }
+
+      function gxmfsCall(fn, ...args) {
+        return new Promise(function (resolve, reject) {
+          try {
+            fn.apply(null, args.concat(function (error, result) {
+              if (error) reject(error);
+              else resolve(result);
+            }));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      }
+
+      async function readGameSaveFiles() {
+        var runtime = getGameRuntime();
+        var gxmfs = runtime && runtime.GXMFS;
+        if (gxmfs && typeof gxmfs.kk === 'function' && typeof gxmfs.nk === 'function') {
+          // Flush local filesystem changes to the connected cloud storage first.
+          if (typeof gxmfs.Ck === 'function') {
+            await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
+          }
+          var listing = await gxmfsCall(gxmfs.kk, { jj: '/_savedata' });
+          var paths = Object.keys(listing && listing.entries ? listing.entries : {});
+          var output = {};
+          await Promise.all(paths.map(async function (path) {
+            var item = await gxmfsCall(gxmfs.nk, path);
+            if (item && item.contents != null) {
+              var contents = item.contents;
+              if (contents instanceof Uint8Array) contents = new Uint8Array(contents);
+              else if (contents instanceof ArrayBuffer) contents = new Uint8Array(contents);
+              else if (ArrayBuffer.isView(contents)) contents = new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength);
+              else return;
+              output[path] = { contents: contents, timestamp: item.timestamp, mode: item.mode };
+            }
+          }));
+          return output;
+        }
+        return getAllSaves();
+      }
+
+      async function writeGameSaveFile(path, bytes) {
+        var runtime = getGameRuntime();
+        var gxmfs = runtime && runtime.GXMFS;
+        if (gxmfs && typeof gxmfs.Ak === 'function') {
+          await gxmfsCall(gxmfs.Ak, path, {
+            timestamp: new Date(),
+            mode: 33206,
+            contents: new Uint8Array(bytes)
+          });
+          if (typeof gxmfs.Ck === 'function') {
+            await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
+          }
+          return;
+        }
+        await setSaveItem(path, bytes);
+      }
+
       window.frivPlusSaveAdapter = {
         exportSave: async function () {
           if (!window.JSZip || typeof getAllSaves !== 'function') {
@@ -743,7 +807,7 @@
             });
           }
 
-          var allData = await getAllSaves();
+          var allData = await readGameSaveFiles();
           var zip = new window.JSZip();
           var count = 0;
 
@@ -851,6 +915,11 @@
 
       async function flushGameFilesystem() {
         var gameWindow = frame && frame.contentWindow;
+        var gxmfs = gameWindow && gameWindow.GXMFS;
+        if (gxmfs && typeof gxmfs.Ck === 'function') {
+          await gxmfsCall(gxmfs.Ck, { jj: '/_savedata' }, false);
+          return;
+        }
         var gameFS = gameWindow && (gameWindow.FS || (gameWindow.Module && gameWindow.Module.FS));
         var syncGameFS = gameFS && typeof gameFS.syncfs === 'function'
           ? gameFS.syncfs.bind(gameFS)
@@ -870,7 +939,7 @@
         if (!gamestarted || pendingAutoFingerprint || Date.now() - lastAutoAttemptAt < 30000) return;
         try {
           await flushGameFilesystem();
-          var allData = await getAllSaves();
+          var allData = await readGameSaveFiles();
           var fingerprint = fingerprintSaves(allData);
           if (!fingerprint || fingerprint === lastSyncedFingerprint) return;
 
