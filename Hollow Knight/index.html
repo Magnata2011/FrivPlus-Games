@@ -436,8 +436,16 @@
         sharedBytes:sharedBytes?sharedBytes.byteLength:0
       });
       if(!userBytes||!userBytes.byteLength||!sharedBytes||!sharedBytes.byteLength) continue;
-      var userValue=values[i];
-      candidates.push({root:root,timestamp:Number(userValue&&userValue.timestamp)||0});
+      // Os arquivos user1.dat são TypedArrays e não carregam timestamp.
+      // O shared.dat, por outro lado, mantém o timestamp atualizado pelo IDBFS.
+      var sharedValue=values[sharedIndex];
+      var sharedTimestamp=sharedValue&&sharedValue.timestamp instanceof Date
+        ? sharedValue.timestamp.getTime()
+        : Number(sharedValue&&sharedValue.timestamp)||0;
+      var userTimestamp=values[i]&&values[i].timestamp instanceof Date
+        ? values[i].timestamp.getTime()
+        : Number(values[i]&&values[i].timestamp)||0;
+      candidates.push({root:root,timestamp:sharedTimestamp||userTimestamp});
     }
     candidates.sort(function(a,b){return b.timestamp-a.timestamp;});
     if(!candidates.length) {
