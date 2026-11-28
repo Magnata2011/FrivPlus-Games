@@ -643,5 +643,145 @@
         applyConfig();
     };
   </script>
+
+  <script>
+    (function () {
+      'use strict';
+      var GAME_ID = 'deltarune';
+      var FORMAT = 'frivplus-deltarune-save';
+      var VERSION = 1;
+
+      function bytesToBase64(bytes) {
+        var binary = '';
+        var chunkSize = 0x8000;
+        for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+        }
+        return btoa(binary);
+      }
+
+      window.frivPlusSaveAdapter = {
+        exportSave: async function () {
+          if (!window.JSZip || typeof getAllSaves !== 'function') {
+            throw new Error('O sistema de arquivos do Deltarune ainda não está pronto.');
+          }
+          var allData = await getAllSaves();
+          var zip = new window.JSZip();
+          var count = 0;
+
+          Object.keys(allData).forEach(function (key) {
+            if (!key.includes('filech') && !key.includes('dr_') && !key.includes('_savedata')) return;
+            var value = allData[key];
+            var rawText = '';
+            if (value && value.contents) {
+              rawText = new TextDecoder().decode(value.contents);
+            } else if (typeof value === 'string') {
+              rawText = value;
+            } else {
+              return;
+            }
+            var cleanKey = key.replace(/^\\/_savedata\\//, '');
+            if (!cleanKey || cleanKey.includes('..')) return;
+            zip.file(cleanKey, rawText);
+            count++;
+          });
+
+          if (!count) {
+            throw new Error('O Deltarune ainda não possui arquivos de progresso para salvar.');
+          }
+
+          var data = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+          return {
+            gameId: GAME_ID,
+            format: FORMAT,
+            version: VERSION,
+            encoding: 'base64',
+            data: bytesToBase64(data),
+            fileCount: count
+          };
+        },
+
+        importSave: async function (saveData) {
+          if (!window.JSZip || !saveData || saveData.gameId !== GAME_ID ||
+              saveData.format !== FORMAT || saveData.version !== VERSION ||
+              saveData.encoding !== 'base64' || typeof saveData.data !== 'string') {
+            throw new Error('Este arquivo não é um salvamento compatível do Deltarune.');
+          }
+
+          var zip;
+          try {
+            zip = await window.JSZip.loadAsync(saveData.data, { base64: true });
+          } catch (_) {
+            throw new Error('O arquivo de salvamento do Deltarune está corrompido.');
+          }
+
+          var entries = [];
+          zip.forEach(function (relativePath, entry) {
+            if (entry.dir) return;
+            var normalized = relativePath.replace(/\\\\/g, '/').replace(/^\\/+/, '');
+            if (!normalized || normalized.split('/').some(function (part) { return part === '..'; })) return;
+            entries.push(entry.async('string').then(function (content) {
+              var fullKey = '/_savedata/' + normalized;
+              return setSaveItem(fullKey, content);
+            }));
+          });
+
+          if (!entries.length) {
+            throw new Error('O arquivo de salvamento do Deltarune não contém arquivos válidos.');
+          }
+          await Promise.all(entries);
+          return { reloadRequired: true };
+        }
+      };
+
+      window.addEventListener('message', async function (event) {
+        if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+        var message = event.data;
+        if (message.gameId !== GAME_ID || typeof message.requestId !== 'string') return;
+
+        if (message.type === 'frivplus:save-request') {
+          try {
+            var saveData = await window.frivPlusSaveAdapter.exportSave();
+            window.parent.postMessage({
+              type: 'frivplus:save-response',
+              gameId: GAME_ID,
+              requestId: message.requestId,
+              slotName: 'Principal',
+              saveData: saveData
+            }, event.origin);
+          } catch (error) {
+            window.parent.postMessage({
+              type: 'frivplus:save-response',
+              gameId: GAME_ID,
+              requestId: message.requestId,
+              error: error instanceof Error ? error.message : 'Falha ao exportar o progresso do Deltarune.'
+            }, event.origin);
+          }
+        }
+
+        if (message.type === 'frivplus:restore-request') {
+          try {
+            await window.frivPlusSaveAdapter.importSave(message.saveData);
+            window.parent.postMessage({
+              type: 'frivplus:restore-response',
+              gameId: GAME_ID,
+              requestId: message.requestId,
+              success: true
+            }, event.origin);
+            setTimeout(function () { window.location.reload(); }, 700);
+          } catch (error) {
+            window.parent.postMessage({
+              type: 'frivplus:restore-response',
+              gameId: GAME_ID,
+              requestId: message.requestId,
+              success: false,
+              error: error instanceof Error ? error.message : 'Falha ao restaurar o progresso do Deltarune.'
+            }, event.origin);
+          }
+        }
+      });
+    })();
+  </script>
+
 </body>
 </html>
