@@ -1,763 +1,557 @@
 /*
- * WigdosXP Unified Save System for deltarune
- * Handles: IndexedDB ↔ localStorage ↔ WigdosXP parent frame ↔ Firebase
+ * FrivPlus save adapter for UNDERTALE.
+ *
+ * This port stores its Emscripten IDBFS save filesystem in:
+ *   IndexedDB database: /_savedata
+ *   Object store:       FILE_DATA
+ *   Database version:   21
+ *
+ * The adapter only reads and upserts records from that store. It never clears
+ * localStorage, deletes IndexedDB data, or removes records absent from a backup.
  */
+(function () {
+  'use strict';
 
-(function() {
-    'use strict';
-    
-    // ============================================================================
-    // CONFIGURATION
-    // ============================================================================
-    
-    const CONFIG = {
-        gameId: 'ut',
-        debug: true,
-        
-        // IndexedDB settings
-        db: {
-            name: '/_savedata',
-            storeName: 'FILE_DATA'
-        },
-        
-        // localStorage prefix for save files
-        localStoragePrefix: 'ut',
-        
-        // Sync intervals
-        indexedDBSyncInterval: 10000, // 10 seconds
-        wigdosXPSyncInterval: 5000     // 5 seconds
-    };
+  var GAME_ID = 'undertale';
+  var FORMAT = 'frivplus-undertale-idbfs';
+  var VERSION = 1;
+  var DB_NAME = '/_savedata';
+  var STORE_NAME = 'FILE_DATA';
+  var DB_VERSION = 21;
+  var SAVE_PREFIX = '/_savedata/';
 
-    // ============================================================================
-    // LOGGING
-    // ============================================================================
-    
-    function log(message, data = null) {
-        if (CONFIG.debug) {
-            console.debug('[WigdosXP Unified Save]', message, data || '');
+  var filesystemSyncQueue = Promise.resolve();
+  var autoSaveTimer = null;
+  var scanInProgress = false;
+  var lastSyncedFingerprint = null;
+  var pendingAutoFingerprint = null;
+  var pendingAutoAt = 0;
+  var lastAutoAttemptAt = 0;
+
+  function logWarning(message, error) {
+    try {
+      console.warn('[FrivPlus UNDERTALE]', message, error || '');
+    } catch (_) {}
+  }
+
+  function openExistingDatabase() {
+    return new Promise(function (resolve, reject) {
+      var request;
+      var missingDatabase = false;
+
+      try {
+        request = window.indexedDB.open(DB_NAME);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+
+      request.onupgradeneeded = function (event) {
+        // Opening a missing database without a version would create an empty
+        // version-1 database. Abort that creation: export must be read-only.
+        if (event.oldVersion === 0) {
+          missingDatabase = true;
+          try {
+            event.target.transaction.abort();
+          } catch (_) {}
         }
-    }
+      };
 
-    // Serialization helpers to preserve binary/Date types when moving data to localStorage
-    function arrayBufferToBase64(buffer) {
-        var binary = '';
-        var bytes = new Uint8Array(buffer);
-        var len = bytes.byteLength;
-        for (var i = 0; i < len; i++) binary += String.fromCharCode(bytes[i]);
-        return btoa(binary);
-    }
-
-    function base64ToArrayBuffer(base64) {
-        var binary = atob(base64);
-        var len = binary.length;
-        var bytes = new Uint8Array(len);
-        for (var i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-        return bytes.buffer;
-    }
-
-    function blobToBase64(blob) {
-        return new Promise((resolve, reject) => {
-            var reader = new FileReader();
-            reader.onload = function() {
-                var dataUrl = reader.result || '';
-                var comma = dataUrl.indexOf(',');
-                resolve(dataUrl.slice(comma + 1));
-            };
-            reader.onerror = reject;
-            reader.readAsDataURL(blob);
-        });
-    }
-
-    // Recursively serialize values for localStorage. Returns a Promise<string>.
-    async function serializeForLocalStorage(value) {
-        if (value === null) return 'JS:__NULL__';
-        if (value === undefined) return 'JS:__UNDEFINED__';
-        if (value instanceof Date) return 'DATE:' + value.getTime();
-        if (value instanceof ArrayBuffer) return 'AB:' + arrayBufferToBase64(value);
-        if (ArrayBuffer.isView(value)) {
-            var ctorName = (value.constructor && value.constructor.name) || 'Uint8Array';
-            return 'TA:' + ctorName + ':' + arrayBufferToBase64(value.buffer);
+      request.onsuccess = function () {
+        var db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.close();
+          resolve(null);
+          return;
         }
-        if (value instanceof Blob) {
-            var b64 = await blobToBase64(value);
-            return 'BL:' + b64;
+        resolve(db);
+      };
+
+      request.onerror = function () {
+        if (missingDatabase || (request.error && request.error.name === 'AbortError')) {
+          resolve(null);
+        } else {
+          reject(request.error || new Error('Não foi possível abrir o banco de saves do UNDERTALE.'));
         }
-        if (typeof value === 'object') {
-            // Serialize each property recursively, storing the serialized strings in an object
-            var out = Array.isArray(value) ? [] : {};
-            for (var k in value) {
-                if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
-                out[k] = await serializeForLocalStorage(value[k]);
-            }
-            return 'OBJ:' + JSON.stringify(out);
-        }
-        // primitive (number, string, boolean)
-        return 'JS:' + JSON.stringify(value);
-    }
-
-    // Recursively deserialize a previously serialized string
-    function deserializeFromLocalStorage(str) {
-        if (str === null) return null;
-        if (str === 'JS:__NULL__') return null;
-        if (str === 'JS:__UNDEFINED__') return undefined;
-        if (str.indexOf('AB:') === 0) return base64ToArrayBuffer(str.slice(3));
-        if (str.indexOf('TA:') === 0) {
-            // Typed array: format TA:ConstructorName:base64
-            var rest = str.slice(3);
-            var idx = rest.indexOf(':');
-            if (idx === -1) return base64ToArrayBuffer(rest);
-            var ctor = rest.slice(0, idx);
-            var b64 = rest.slice(idx + 1);
-            var ab = base64ToArrayBuffer(b64);
-            try {
-                var T = typeof globalThis !== 'undefined' && globalThis[ctor] ? globalThis[ctor] : null;
-                if (T) return new T(ab);
-            } catch (e) {}
-            return ab;
-        }
-        if (str.indexOf('BL:') === 0) return new Blob([base64ToArrayBuffer(str.slice(3))], { type: 'application/octet-stream' });
-        if (str.indexOf('DATE:') === 0) return new Date(Number(str.slice(5)));
-        if (str.indexOf('JS:') === 0) return JSON.parse(str.slice(3));
-        if (str.indexOf('OBJ:') === 0) {
-            var inner = JSON.parse(str.slice(4));
-            function rev(v) {
-                if (v === null) return null;
-                if (typeof v === 'string') {
-                    // strings in the object are serialized pieces; call again to deserialize leaf
-                    return deserializeFromLocalStorage(v);
-                }
-                if (Array.isArray(v)) return v.map(rev);
-                if (typeof v === 'object') {
-                    var o = Array.isArray(v) ? [] : {};
-                    for (var p in v) if (Object.prototype.hasOwnProperty.call(v, p)) o[p] = rev(v[p]);
-                    return o;
-                }
-                return v;
-            }
-            return rev(inner);
-        }
-        // Unknown format; return raw string
-        return str;
-    }
-    
-    // ============================================================================
-    // GAME STARTUP MANAGEMENT
-    // ============================================================================
-    
-    const START_MESSAGE = '✅ Save data loaded from Firestore into iframe';
-    let _gameStarted = false;
-    let _startAttempted = false;
-    
-    function _startGameOnce() {
-        if (_gameStarted || _startAttempted) return;
-        _startAttempted = true;
-        
-        log('Starting game...');
-        
-        // Try different possible game start functions
-        const startFunctions = [
-            () => typeof startGame === 'function' && startGame(),
-            () => typeof GameMaker_Init === 'function' && GameMaker_Init(),
-            () => typeof window.GameMaker_Init === 'function' && window.GameMaker_Init()
-        ];
-        
-        for (const fn of startFunctions) {
-            try {
-                if (fn()) {
-                    log('Game started successfully');
-                    _gameStarted = true;
-                    break;
-                }
-            } catch (e) {
-                // Try next function
-            }
-        }
-        
-        // Set deltarune_loaded flag
-        if (!localStorage.getItem('deltarune_loaded')) {
-            localStorage.setItem('deltarune_loaded', 'true');
-            log('Set deltarune_loaded flag');
-        }
-        
-        _gameStarted = true;
-    }
-    
-    function setupConsoleWrapper() {
-        if (typeof console === 'undefined') return;
-        
-        const _orig = console.debug.bind(console);
-        console.debug = function(...args) {
-            try { _orig(...args); } catch (e) {}
-            try {
-                // In background-save mode we do not auto-start the game.
-                // Keep console output intact but don't trigger `_startGameOnce` here.
-                if (_gameStarted) return;
-                for (const a of args) {
-                    if (typeof a === 'string' && a.includes(START_MESSAGE)) {
-                        log('Detected save-ready log (no auto-start in background mode).');
-                        break;
-                    }
-                }
-            } catch (e) {}
-        };
-    }
-    
-    // ============================================================================
-    // INDEXEDDB OPERATIONS
-    // ============================================================================
-    
-    const IndexedDBSync = {
-        openDB: function() {
-            return new Promise((resolve, reject) => {
-                const request = indexedDB.open(CONFIG.db.name);
-                
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => {
-                    const db = request.result;
-                    if (!db.objectStoreNames.contains(CONFIG.db.storeName)) {
-                        // Try to create the object store via a version upgrade
-                        try {
-                            const currentVersion = db.version || 1;
-                            db.close();
-                            console.warn('[WigdosXP Unified Save] Store', CONFIG.db.storeName, 'not found — attempting to create it (upgrade).');
-                            const upgradeReq = indexedDB.open(CONFIG.db.name, currentVersion + 1);
-                            upgradeReq.onupgradeneeded = function(evt) {
-                                const upgDb = evt.target.result;
-                                if (!upgDb.objectStoreNames.contains(CONFIG.db.storeName)) {
-                                    const os = upgDb.createObjectStore(CONFIG.db.storeName);
-                                    try {
-                                        // create a timestamp index similar to runner expectations
-                                        os.createIndex && os.createIndex('timestamp', 'timestamp', { unique: false });
-                                        console.info('[WigdosXP Unified Save] Created object store and index', CONFIG.db.storeName, 'index:timestamp');
-                                    } catch (e) {
-                                        console.warn('[WigdosXP Unified Save] Could not create index on new store', e);
-                                    }
-                                }
-                            };
-                            upgradeReq.onerror = function() { reject(upgradeReq.error || new Error('Upgrade failed')); };
-                            upgradeReq.onsuccess = function() { resolve(upgradeReq.result); };
-                        } catch (e) {
-                            reject(e);
-                        }
-                        return;
-                    }
-                    resolve(db);
-                };
-            });
-        },
-        
-        getAllFromIndexedDB: function() {
-            return new Promise(async (resolve, reject) => {
-                try {
-                    const db = await this.openDB();
-                    const transaction = db.transaction([CONFIG.db.storeName], 'readonly');
-                    const store = transaction.objectStore(CONFIG.db.storeName);
-
-                    const values = [];
-                    const keys = [];
-                    const timestamps = {}; // map key -> timestamp (if available via index)
-
-                    // If index 'timestamp' exists, build a mapping from primaryKey -> timestamp
-                    if (store.indexNames && store.indexNames.contains && store.indexNames.contains('timestamp')) {
-                        await new Promise((res, rej) => {
-                            const idxCursorReq = store.index('timestamp').openKeyCursor();
-                            idxCursorReq.onsuccess = ev => {
-                                const cur = ev.target.result;
-                                if (!cur) return res();
-                                try {
-                                    timestamps[cur.primaryKey] = cur.key;
-                                } catch (e) {}
-                                cur.continue && cur.continue();
-                            };
-                            idxCursorReq.onerror = ev => rej(ev.target.error || ev.error || new Error('index cursor error'));
-                        });
-                    }
-
-                    await new Promise((res, rej) => {
-                        const req = store.openCursor();
-                        req.onsuccess = ev => {
-                            const cur = ev.target.result;
-                            if (!cur) return res();
-                            keys.push(cur.primaryKey);
-                            values.push(cur.value);
-                            // attach timestamp if we found it via the index
-                            if (typeof timestamps[cur.primaryKey] !== 'undefined') {
-                                // leave mapping in separate structure so we don't mutate binary values
-                            }
-                            cur.continue && cur.continue();
-                        };
-                        req.onerror = ev => rej(ev.target.error || ev.error || new Error('cursor error'));
-                    });
-
-                    resolve({ values, keys, timestamps });
-                } catch (error) {
-                    reject(error);
-                }
-            });
-        },
-        
-        saveToIndexedDB: function(key, data) {
-            return new Promise(async (resolve, reject) => {
-                try {
-                    const db = await this.openDB();
-                    const transaction = db.transaction([CONFIG.db.storeName], 'readwrite');
-                    const store = transaction.objectStore(CONFIG.db.storeName);
-                    const request = store.put(data, key);
-                    
-                    request.onerror = () => reject(request.error);
-                    request.onsuccess = () => resolve(request.result);
-                } catch (error) {
-                    reject(error);
-                }
-            });
-        },
-        
-        // Export IndexedDB → localStorage
-        exportToLocalStorage: function() {
-            return new Promise(async (resolve, reject) => {
-                try {
-                    const data = await this.getAllFromIndexedDB();
-                    
-                    if (data.keys.length === 0) {
-                        log('No save data in IndexedDB to export');
-                        resolve(0);
-                        return;
-                    }
-                    // Serialize each value (handles binary Date/ArrayBuffer/Blob) and store as string
-                    const MAX_LOCALSTORAGE_BYTES = 4 * 1024 * 1024; // 4MB soft limit per origin (adjust as needed)
-                    const storePromises = data.keys.map(async (key, index) => {
-                        const localStorageKey = CONFIG.localStoragePrefix + key;
-                        const value = data.values[index];
-                        try {
-                            const serialized = await serializeForLocalStorage(value);
-                            // Size check (approximate, char -> byte)
-                            if (serialized.length > MAX_LOCALSTORAGE_BYTES) {
-                                console.warn('[WigdosXP Unified Save] Skipping export of', key, '— serialized size', serialized.length, 'bytes exceeds limit');
-                                return false;
-                            }
-                            localStorage.setItem(localStorageKey, serialized);
-                            // If we have a timestamp mapping from the DB index, preserve it as companion meta
-                            if (data.timestamps && typeof data.timestamps[key] !== 'undefined') {
-                                try {
-                                    localStorage.setItem(localStorageKey + '::ts', String(data.timestamps[key]));
-                                } catch (e) {}
-                            }
-                            return true;
-                        } catch (serr) {
-                            console.error('Error serializing key', key, serr);
-                            return false;
-                        }
-                    });
-
-                    const results = await Promise.all(storePromises);
-                    const successCount = results.filter(Boolean).length;
-                    log('✓ IndexedDB → localStorage:', successCount, 'files (', data.keys.length, 'found )');
-                    resolve(successCount);
-
-                    // Notify WigdosXP that save data changed
-                    WigdosXPSync.notifySaveDataChanged();
-                    
-                } catch (error) {
-                    console.error('Error exporting to localStorage:', error);
-                    reject(error);
-                }
-            });
-        },
-        
-        // Import localStorage → IndexedDB
-        importFromLocalStorage: function() {
-            return new Promise(async (resolve, reject) => {
-                try {
-                    let importCount = 0;
-                    const promises = [];
-                    
-                    for (let i = 0; i < localStorage.length; i++) {
-                        const localKey = localStorage.key(i);
-                        
-                        if (!localKey) continue;
-                        // Skip companion timestamp meta keys we create (suffix '::ts')
-                        if (localKey.endsWith('::ts')) continue;
-
-                        if (localKey && localKey.startsWith(CONFIG.localStoragePrefix)) {
-                            const indexedDBKey = localKey.substring(CONFIG.localStoragePrefix.length);
-                            const dataString = localStorage.getItem(localKey);
-                            try {
-                                const data = deserializeFromLocalStorage(dataString);
-                                promises.push(
-                                    this.saveToIndexedDB(indexedDBKey, data).then(async () => {
-                                        importCount++;
-                                        log('✓ Restored to IndexedDB:', indexedDBKey);
-
-                                        // After writing, try to verify whether the 'timestamp' index/value exists and log it
-                                        try {
-                                            const db = await this.openDB();
-                                            const tx = db.transaction([CONFIG.db.storeName], 'readonly');
-                                            const store = tx.objectStore(CONFIG.db.storeName);
-                                            if (store.indexNames && store.indexNames.contains && store.indexNames.contains('timestamp')) {
-                                                await new Promise((res, rej) => {
-                                                    const idxReq = store.index('timestamp').getKey(indexedDBKey);
-                                                    idxReq.onsuccess = ev => {
-                                                        const foundTs = ev.target.result;
-                                                        const metaKey = CONFIG.localStoragePrefix + indexedDBKey + '::ts';
-                                                        const expected = localStorage.getItem(metaKey);
-                                                        console.debug('[WigdosXP Unified Save] Post-import timestamp check for', indexedDBKey, 'indexTs=', foundTs, 'expectedTs=', expected);
-                                                        res();
-                                                    };
-                                                    idxReq.onerror = ev => {
-                                                        console.warn('[WigdosXP Unified Save] Could not read timestamp index for', indexedDBKey, ev && ev.target && ev.target.error);
-                                                        res();
-                                                    };
-                                                });
-                                            }
-                                        } catch (e) {
-                                            console.warn('[WigdosXP Unified Save] Timestamp verification failed for', indexedDBKey, e);
-                                        }
-                                    })
-                                );
-                            } catch (parseError) {
-                                console.error('Deserialize error for key:', localKey, parseError);
-                            }
-                        }
-                    }
-                    
-                    await Promise.all(promises);
-                    
-                    if (importCount > 0) {
-                        log('✓ localStorage → IndexedDB:', importCount, 'files');
-                    }
-                    
-                    resolve(importCount);
-                } catch (error) {
-                    console.error('Error importing from localStorage:', error);
-                    reject(error);
-                }
-            });
-        },
-        
-        initialize: function() {
-            log('Initializing IndexedDB sync...');
-            
-            this.importFromLocalStorage()
-                .then(() => {
-                    return this.exportToLocalStorage();
-                })
-                .then(() => {
-                    log('✓ IndexedDB sync initialized');
-                    
-                    // Periodic IndexedDB → localStorage sync
-                    setInterval(() => {
-                        this.exportToLocalStorage().catch(err => {
-                            console.error('Periodic IndexedDB sync failed:', err);
-                        });
-                    }, CONFIG.indexedDBSyncInterval);
-                })
-                .catch(error => {
-                    console.error('IndexedDB sync initialization failed:', error);
-                });
-        }
-    };
-    
-    // ============================================================================
-    // WIGDOSXP PARENT FRAME COMMUNICATION
-    // ============================================================================
-    
-    const WigdosXPSync = {
-        isInIframe: window.parent !== window,
-        lastSyncedData: null,
-        
-        // Send all localStorage to WigdosXP parent
-        notifySaveDataChanged: function() {
-            if (!this.isInIframe) return;
-            
-            try {
-                const allLocalStorageData = {};
-                
-                for (let i = 0; i < localStorage.length; i++) {
-                    const key = localStorage.key(i);
-                    // don't send internal timestamp meta keys
-                    if (!key || key.endsWith('::ts')) continue;
-                    allLocalStorageData[key] = localStorage.getItem(key);
-                }
-                
-                // Only send if data actually changed
-                const dataString = JSON.stringify(allLocalStorageData);
-                if (dataString === this.lastSyncedData) {
-                    return;
-                }
-                this.lastSyncedData = dataString;
-                
-                window.parent.postMessage({
-                    type: 'saveDataChanged',
-                    gameId: CONFIG.gameId,
-                    allLocalStorageData: allLocalStorageData
-                }, '*');
-                
-                log('✓ localStorage → WigdosXP parent frame');
-                
-            } catch (error) {
-                console.error('Error notifying WigdosXP:', error);
-            }
-        },
-        
-        // Request initial save data from WigdosXP
-        requestInitialSaveData: function() {
-            if (!this.isInIframe) return;
-            
-            const messageId = `initial_load_${Date.now()}`;
-            
-            log('Requesting initial save data from WigdosXP...');
-            
-            const timeout = setTimeout(() => {
-                log('Timeout waiting for initial save data');
-            }, 5000);
-            
-            const responseHandler = function(event) {
-                if (event.data && event.data.type === 'initialSaveDataResponse' && event.data.messageId === messageId) {
-                    clearTimeout(timeout);
-                    window.removeEventListener('message', responseHandler);
-                    
-                    log('Received initial save data from WigdosXP');
-                    
-                    if (event.data.allLocalStorageData && Object.keys(event.data.allLocalStorageData).length > 0) {
-                        log('Loading initial save data:', Object.keys(event.data.allLocalStorageData).length, 'items');
-                        
-                        // Load into localStorage
-                        Object.keys(event.data.allLocalStorageData).forEach(key => {
-                            localStorage.setItem(key, event.data.allLocalStorageData[key]);
-                        });
-                        
-                        // Then sync to IndexedDB
-                        IndexedDBSync.importFromLocalStorage().then(() => {
-                            log('✓ WigdosXP → localStorage → IndexedDB complete');
-                            
-                            // Start game after save data is loaded
-                            // NOTE: running in background-save mode — do NOT auto-start the game here.
-                            log('Save data loaded; background sync complete (no auto-start).');
-                        });
-                        
-                        window.dispatchEvent(new CustomEvent('wigdosxp-save-loaded', {
-                            detail: {
-                                gameId: CONFIG.gameId,
-                                data: event.data.allLocalStorageData,
-                                isInitialLoad: true
-                            }
-                        }));
-                    }
-                }
-            };
-            
-            window.addEventListener('message', responseHandler);
-            
-            window.parent.postMessage({
-                type: 'getInitialSaveData',
-                gameId: CONFIG.gameId,
-                messageId: messageId
-            }, '*');
-        },
-        
-        // Handle messages from WigdosXP parent
-        setupMessageListeners: function() {
-            if (!this.isInIframe) return;
-            
-            window.addEventListener('message', function(event) {
-                if (window.parent === window || !event.data || !event.data.type) return;
-                
-                log('Received message from WigdosXP:', event.data.type);
-                
-                switch (event.data.type) {
-                    case 'getAllLocalStorageData':
-                        WigdosXPSync.handleGetAllLocalStorageData(event);
-                        break;
-                        
-                    case 'setAllLocalStorageData':
-                        WigdosXPSync.handleSetAllLocalStorageData(event);
-                        break;
-                        
-                    case 'requestSnapshot':
-                        WigdosXPSync.handleSnapshotRequest(event);
-                        break;
-                }
-            });
-        },
-        
-        handleGetAllLocalStorageData: function(event) {
-            try {
-                const allLocalStorageData = {};
-                
-                for (let i = 0; i < localStorage.length; i++) {
-                    const key = localStorage.key(i);
-                    allLocalStorageData[key] = localStorage.getItem(key);
-                }
-                
-                event.source.postMessage({
-                    type: 'saveDataResponse',
-                    messageId: event.data.messageId,
-                    allLocalStorageData: allLocalStorageData
-                }, event.origin);
-                
-                log('✓ Sent save data to WigdosXP');
-                
-            } catch (error) {
-                console.error('Error getting localStorage:', error);
-                event.source.postMessage({
-                    type: 'saveDataResponse',
-                    messageId: event.data.messageId,
-                    allLocalStorageData: null,
-                    error: error.message
-                }, event.origin);
-            }
-        },
-        
-        handleSetAllLocalStorageData: function(event) {
-            try {
-                if (event.data.allLocalStorageData) {
-                    log('Restoring save data from WigdosXP:', Object.keys(event.data.allLocalStorageData).length, 'items');
-                    
-                    // Clear and restore localStorage
-                    localStorage.clear();
-                    
-                    Object.keys(event.data.allLocalStorageData).forEach(key => {
-                        localStorage.setItem(key, event.data.allLocalStorageData[key]);
-                    });
-                    
-                    // Sync to IndexedDB
-                    IndexedDBSync.importFromLocalStorage().then(() => {
-                        log('✓ WigdosXP → localStorage → IndexedDB complete');
-                        
-                        // Send success response
-                        event.source.postMessage({
-                            type: 'loadDataResponse',
-                            messageId: event.data.messageId,
-                            success: true
-                        }, event.origin);
-                        
-                        // Reload page to apply save data
-                        log('Reloading page to apply save data...');
-                        setTimeout(() => {
-                            window.location.reload();
-                        }, 100);
-                    });
-                    
-                    window.dispatchEvent(new CustomEvent('wigdosxp-save-loaded', {
-                        detail: {
-                            gameId: CONFIG.gameId,
-                            data: event.data.allLocalStorageData
-                        }
-                    }));
-                }
-                
-            } catch (error) {
-                console.error('Error setting localStorage:', error);
-                event.source.postMessage({
-                    type: 'loadDataResponse',
-                    messageId: event.data.messageId,
-                    success: false,
-                    error: error.message
-                }, event.origin);
-            }
-        },
-        
-        handleSnapshotRequest: function(event) {
-            try {
-                if (typeof html2canvas !== 'undefined') {
-                    html2canvas(document.body, {
-                        width: 240,
-                        height: 140,
-                        scale: 0.3
-                    }).then(canvas => {
-                        event.source.postMessage({
-                            type: 'snapshotResponse',
-                            messageId: event.data.messageId,
-                            dataUrl: canvas.toDataURL('image/png')
-                        }, event.origin);
-                        log('✓ Sent snapshot to WigdosXP');
-                    }).catch(err => {
-                        log('Snapshot capture failed:', err);
-                        event.source.postMessage({
-                            type: 'snapshotResponse',
-                            messageId: event.data.messageId,
-                            dataUrl: null
-                        }, event.origin);
-                    });
-                } else {
-                    event.source.postMessage({
-                        type: 'snapshotResponse',
-                        messageId: event.data.messageId,
-                        dataUrl: null
-                    }, event.origin);
-                }
-            } catch (error) {
-                console.error('Error handling snapshot:', error);
-            }
-        },
-        
-        sendReadySignal: function() {
-            if (!this.isInIframe) return;
-            
-            setTimeout(() => {
-                window.parent.postMessage({
-                    type: 'wigdosxp-integration-ready',
-                    gameId: CONFIG.gameId
-                }, '*');
-                log('✓ Sent ready signal to WigdosXP');
-            }, 1000);
-        },
-        
-        initialize: function() {
-            if (!this.isInIframe) {
-                log('Running standalone - WigdosXP sync disabled');
-                return;
-            }
-            
-            log('Initializing WigdosXP sync...');
-            this.requestInitialSaveData();
-            this.setupMessageListeners();
-            this.sendReadySignal();
-            
-            // Periodic localStorage → WigdosXP sync
-            setInterval(() => {
-                this.notifySaveDataChanged();
-            }, CONFIG.wigdosXPSyncInterval);
-        }
-    };
-    
-    // ============================================================================
-    // INITIALIZATION
-    // ============================================================================
-    
-    log('WigdosXP Unified Save System starting...');
-    
-    // Set up console wrapper to detect game ready
-    setupConsoleWrapper();
-    
-    // Wait for IndexedDB to be created by the game
-    window.addEventListener('load', function() {
-        (async function waitForIndexedDB() {
-            log('Waiting for IndexedDB to be created by the game...');
-
-            while (true) {
-                try {
-                    await IndexedDBSync.openDB();
-                    log('✓ IndexedDB found, initializing...');
-
-                    // Initialize IndexedDB sync first
-                    IndexedDBSync.initialize();
-
-                    // Then initialize WigdosXP sync
-                    WigdosXPSync.initialize();
-
-                    log('✓ Unified save system initialized');
-                    break;
-                } catch (error) {
-                    // Quietly wait for the game to create the DB/store and try again
-                    await new Promise(resolve => setTimeout(resolve, 1500));
-                }
-            }
-        })();
+      };
     });
-    
-    // No fallback start: save-sync runs in background and will not auto-start the game.
-    
-    log('✓ Unified save system ready');
-    
+  }
+
+  function openWritableDatabase() {
+    return new Promise(function (resolve, reject) {
+      var request;
+
+      try {
+        // The game itself opens this database at version 21. Creating or
+        // upgrading it to the same schema lets restore run before first boot.
+        request = window.indexedDB.open(DB_NAME, DB_VERSION);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+
+      request.onupgradeneeded = function (event) {
+        var db = event.target.result;
+        var transaction = event.target.transaction;
+        var store = db.objectStoreNames.contains(STORE_NAME)
+          ? transaction.objectStore(STORE_NAME)
+          : db.createObjectStore(STORE_NAME);
+
+        if (!store.indexNames.contains('timestamp')) {
+          store.createIndex('timestamp', 'timestamp', { unique: false });
+        }
+      };
+
+      request.onsuccess = function () {
+        var db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.close();
+          reject(new Error('O banco do UNDERTALE não contém o armazenamento FILE_DATA.'));
+          return;
+        }
+        resolve(db);
+      };
+
+      request.onerror = function () {
+        reject(request.error || new Error('Não foi possível preparar o banco de saves do UNDERTALE.'));
+      };
+
+      request.onblocked = function () {
+        reject(new Error('O banco de saves está ocupado por outra aba. Feche outras abas do UNDERTALE e tente novamente.'));
+      };
+    });
+  }
+
+  function getGameFilesystem() {
+    if (window.FS && typeof window.FS.syncfs === 'function') return window.FS;
+    if (window.Module && window.Module.FS && typeof window.Module.FS.syncfs === 'function') {
+      return window.Module.FS;
+    }
+    return null;
+  }
+
+  function flushGameFilesystem() {
+    var filesystem = getGameFilesystem();
+    if (!filesystem) return Promise.resolve(false);
+
+    var operation = filesystemSyncQueue.then(function () {
+      return new Promise(function (resolve, reject) {
+        try {
+          // IDBFS syncfs(false) flushes the in-memory save filesystem to IDB.
+          filesystem.syncfs(false, function (error) {
+            if (error) reject(error);
+            else resolve(true);
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+
+    filesystemSyncQueue = operation.catch(function () {});
+    return operation;
+  }
+
+  function readAllRecords() {
+    return new Promise(async function (resolve, reject) {
+      var db;
+      try {
+        db = await openExistingDatabase();
+        if (!db) {
+          resolve([]);
+          return;
+        }
+
+        var transaction = db.transaction(STORE_NAME, 'readonly');
+        var store = transaction.objectStore(STORE_NAME);
+        var request = store.openCursor();
+        var records = [];
+
+        request.onsuccess = function (event) {
+          var cursor = event.target.result;
+          if (!cursor) return;
+
+          records.push({
+            key: String(cursor.primaryKey),
+            value: cursor.value
+          });
+          cursor.continue();
+        };
+
+        request.onerror = function () {
+          try { db.close(); } catch (_) {}
+          reject(request.error || new Error('Falha ao ler os arquivos de save do UNDERTALE.'));
+        };
+
+        transaction.oncomplete = function () {
+          db.close();
+          resolve(records);
+        };
+
+        transaction.onerror = function () {
+          var error = transaction.error || new Error('A leitura do banco de saves foi interrompida.');
+          try { db.close(); } catch (_) {}
+          reject(error);
+        };
+
+        transaction.onabort = function () {
+          var error = transaction.error || new Error('A leitura do banco de saves foi cancelada.');
+          try { db.close(); } catch (_) {}
+          reject(error);
+        };
+      } catch (error) {
+        if (db) {
+          try { db.close(); } catch (_) {}
+        }
+        reject(error);
+      }
+    });
+  }
+
+  function normalizeSaveKey(key) {
+    if (typeof key !== 'string' || key.indexOf(SAVE_PREFIX) !== 0) return null;
+
+    var relative = key.slice(SAVE_PREFIX.length);
+    if (!relative) return null;
+
+    var parts = relative.split('/');
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i] || parts[i] === '.' || parts[i] === '..') return null;
+    }
+
+    return key;
+  }
+
+  function toUint8Array(value) {
+    if (value instanceof Uint8Array) return new Uint8Array(value);
+    if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+    }
+    return null;
+  }
+
+  function bytesToBase64(bytes) {
+    var binary = '';
+    var chunkSize = 0x8000;
+    for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+    }
+    return window.btoa(binary);
+  }
+
+  function base64ToBytes(base64) {
+    var binary;
+    try {
+      binary = window.atob(base64);
+    } catch (_) {
+      throw new Error('Um dos arquivos do backup do UNDERTALE está em formato inválido.');
+    }
+
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function timestampToNumber(value) {
+    var timestamp = value instanceof Date ? value.getTime() : Number(value);
+    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
+  }
+
+  function createSaveData(records) {
+    var files = [];
+
+    records.forEach(function (record) {
+      var key = normalizeSaveKey(record.key);
+      if (!key) return;
+
+      var value = record.value;
+      // IDBFS normally stores { timestamp, mode, contents }. Accept a raw
+      // typed-array value as well so an older save record is not discarded.
+      var contents = value && value.contents !== undefined ? value.contents : value;
+      var bytes = toUint8Array(contents);
+      if (!bytes) return;
+
+      files.push({
+        key: key,
+        data: bytesToBase64(bytes),
+        timestamp: timestampToNumber(value && value.timestamp),
+        mode: Number.isFinite(Number(value && value.mode))
+          ? Number(value.mode)
+          : 33206
+      });
+    });
+
+    if (!files.length) {
+      throw new Error('O UNDERTALE ainda não possui arquivos de progresso salvos.');
+    }
+
+    files.sort(function (a, b) {
+      return a.key.localeCompare(b.key);
+    });
+
+    return {
+      gameId: GAME_ID,
+      format: FORMAT,
+      version: VERSION,
+      storage: 'emscripten-idbfs',
+      database: DB_NAME,
+      store: STORE_NAME,
+      encoding: 'base64',
+      files: files,
+      fileCount: files.length
+    };
+  }
+
+  async function exportSave() {
+    // If the runtime is already active, flush its in-memory IDBFS state first.
+    try {
+      await flushGameFilesystem();
+    } catch (error) {
+      // Continue with the last committed IDB snapshot. This avoids turning a
+      // usable backup into a hard failure during runtime startup/shutdown.
+      logWarning('Não foi possível sincronizar o filesystem antes da exportação; usando o último snapshot do IndexedDB.', error);
+    }
+
+    return createSaveData(await readAllRecords());
+  }
+
+  async function importSave(saveData) {
+    if (!saveData ||
+        saveData.gameId !== GAME_ID ||
+        saveData.format !== FORMAT ||
+        saveData.version !== VERSION ||
+        saveData.storage !== 'emscripten-idbfs' ||
+        saveData.database !== DB_NAME ||
+        saveData.store !== STORE_NAME ||
+        saveData.encoding !== 'base64' ||
+        !Array.isArray(saveData.files) ||
+        !saveData.files.length) {
+      throw new Error('Este backup não é compatível com a versão de UNDERTALE do FrivPlus.');
+    }
+
+    // Flush any current in-memory changes before applying the selected backup.
+    try {
+      await flushGameFilesystem();
+    } catch (error) {
+      logWarning('O filesystem atual não pôde ser sincronizado antes da restauração; os arquivos do backup ainda serão aplicados.', error);
+    }
+
+    var prepared = [];
+    var seen = Object.create(null);
+
+    saveData.files.forEach(function (file) {
+      if (!file || typeof file !== 'object') return;
+      var key = normalizeSaveKey(file.key);
+      if (!key || seen[key]) return;
+      if (typeof file.data !== 'string') return;
+
+      var bytes = base64ToBytes(file.data);
+      var timestamp = Number(file.timestamp);
+      var mode = Number(file.mode);
+
+      prepared.push({
+        key: key,
+        value: {
+          timestamp: new Date(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now()),
+          mode: Number.isFinite(mode) ? mode : 33206,
+          contents: bytes
+        }
+      });
+      seen[key] = true;
+    });
+
+    if (!prepared.length) {
+      throw new Error('O backup do UNDERTALE não contém arquivos de save válidos.');
+    }
+
+    var db = await openWritableDatabase();
+    await new Promise(function (resolve, reject) {
+      var transaction;
+      try {
+        transaction = db.transaction(STORE_NAME, 'readwrite');
+        var store = transaction.objectStore(STORE_NAME);
+
+        prepared.forEach(function (record) {
+          // Upsert only. Existing records not present in this backup are kept.
+          store.put(record.value, record.key);
+        });
+      } catch (error) {
+        db.close();
+        reject(error);
+        return;
+      }
+
+      transaction.oncomplete = function () {
+        db.close();
+        resolve();
+      };
+      transaction.onerror = function () {
+        var error = transaction.error || new Error('Falha ao gravar os arquivos restaurados.');
+        db.close();
+        reject(error);
+      };
+      transaction.onabort = function () {
+        var error = transaction.error || new Error('A restauração dos saves foi cancelada.');
+        db.close();
+        reject(error);
+      };
+    });
+
+    return { reloadRequired: true, fileCount: prepared.length };
+  }
+
+  function fingerprintSaveData(saveData) {
+    var hash = 2166136261;
+
+    function addText(value) {
+      for (var i = 0; i < value.length; i++) {
+        hash ^= value.charCodeAt(i) & 255;
+        hash = Math.imul(hash, 16777619);
+      }
+      hash ^= 0;
+      hash = Math.imul(hash, 16777619);
+    }
+
+    saveData.files.forEach(function (file) {
+      addText(file.key);
+      addText(file.data);
+    });
+
+    return saveData.files.length + ':' + (hash >>> 0).toString(16);
+  }
+
+  function getParentOrigin() {
+    try {
+      if (document.referrer) return new URL(document.referrer).origin;
+    } catch (_) {}
+    return '*';
+  }
+
+  async function scanForAutomaticSave() {
+    if (scanInProgress) return;
+    if (pendingAutoFingerprint && Date.now() - pendingAutoAt < 30000) return;
+
+    scanInProgress = true;
+    try {
+      var records = await readAllRecords();
+      if (!records.length) return;
+
+      try {
+        await flushGameFilesystem();
+      } catch (error) {
+        logWarning('Falha ao sincronizar durante a verificação automática de saves.', error);
+      }
+
+      // Read again after the flush so the fingerprint represents the newest
+      // committed version of the Emscripten filesystem.
+      records = await readAllRecords();
+      var saveData = createSaveData(records);
+      var fingerprint = fingerprintSaveData(saveData);
+
+      if (fingerprint === lastSyncedFingerprint) return;
+      if (Date.now() - lastAutoAttemptAt < 10000) return;
+
+      pendingAutoFingerprint = fingerprint;
+      pendingAutoAt = Date.now();
+      lastAutoAttemptAt = Date.now();
+
+      window.parent.postMessage({
+        type: 'frivplus:auto-save',
+        gameId: GAME_ID,
+        requestId: 'undertale-auto-' + Date.now(),
+        fingerprint: fingerprint,
+        slotName: 'Principal',
+        saveData: saveData
+      }, getParentOrigin());
+    } catch (error) {
+      // No save database yet is normal during the game's loading sequence.
+      if (!(error && error.message && error.message.indexOf('não possui arquivos') !== -1)) {
+        logWarning('Não foi possível verificar o salvamento automático do UNDERTALE.', error);
+      }
+    } finally {
+      scanInProgress = false;
+    }
+  }
+
+  function startAutoSaveMonitor() {
+    if (autoSaveTimer) return;
+    window.setTimeout(scanForAutomaticSave, 3000);
+    autoSaveTimer = window.setInterval(scanForAutomaticSave, 6000);
+  }
+
+  window.frivPlusSaveAdapter = {
+    exportSave: exportSave,
+    importSave: importSave,
+    startAutoSaveMonitor: startAutoSaveMonitor
+  };
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+
+    var message = event.data;
+    if (message.gameId !== GAME_ID || typeof message.requestId !== 'string') return;
+
+    var targetOrigin = event.origin && event.origin !== 'null' ? event.origin : '*';
+
+    if (message.type === 'frivplus:auto-save-ack') {
+      if (message.fingerprint === pendingAutoFingerprint) {
+        if (message.success === true) {
+          lastSyncedFingerprint = pendingAutoFingerprint;
+        }
+        pendingAutoFingerprint = null;
+        pendingAutoAt = 0;
+      }
+      return;
+    }
+
+    if (message.type === 'frivplus:save-request') {
+      exportSave().then(function (saveData) {
+        window.parent.postMessage({
+          type: 'frivplus:save-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          slotName: 'Principal',
+          saveData: saveData
+        }, targetOrigin);
+      }).catch(function (error) {
+        window.parent.postMessage({
+          type: 'frivplus:save-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          error: error instanceof Error ? error.message : 'Falha ao exportar os saves do UNDERTALE.'
+        }, targetOrigin);
+      });
+      return;
+    }
+
+    if (message.type === 'frivplus:restore-request') {
+      importSave(message.saveData).then(function (result) {
+        window.parent.postMessage({
+          type: 'frivplus:restore-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: true,
+          fileCount: result.fileCount
+        }, targetOrigin);
+        window.setTimeout(function () {
+          window.location.reload();
+        }, 700);
+      }).catch(function (error) {
+        window.parent.postMessage({
+          type: 'frivplus:restore-response',
+          gameId: GAME_ID,
+          requestId: message.requestId,
+          success: false,
+          error: error instanceof Error ? error.message : 'Falha ao restaurar os saves do UNDERTALE.'
+        }, targetOrigin);
+      });
+    }
+  });
+
+  // Start scanning early; before the first save database exists, scans are no-ops.
+  startAutoSaveMonitor();
+  console.info('[FrivPlus UNDERTALE] Adaptador de saves inicializado.');
 })();
