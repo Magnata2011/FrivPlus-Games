@@ -320,7 +320,7 @@
 (function () {
   'use strict';
   var GAME_ID='hollow-knight', FORMAT='frivplus-hollow-knight-idbfs', VERSION=1;
-  var STORE='FILE_DATA', ROOT='/idbfs/Stratus Dev Ports/Hollow Knight/';
+  var STORE='FILE_DATA', DB_NAME='/idbfs';
   function toBase64(bytes) {
     var out='';
     for(var i=0;i<bytes.length;i+=0x8000) out+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));
@@ -331,50 +331,73 @@
     for(var i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
     return bytes;
   }
-  async function openSaveDB() {
-    if(!indexedDB.databases) throw new Error('Este navegador não permite localizar o armazenamento de saves do Hollow Knight.');
-    var list=await indexedDB.databases();
-    var found=list.find(function(x){return x.name && x.name.indexOf('EM_FS_')===0 && x.name.indexOf('/idbfs')!==-1;});
-    if(!found) throw new Error('O armazenamento do Hollow Knight ainda não foi criado. Inicie o jogo e crie um save primeiro.');
+  function openSaveDB() {
     return new Promise(function(resolve,reject){
-      var req=indexedDB.open(found.name);
+      var req=indexedDB.open(DB_NAME);
       req.onsuccess=function(){
         var db=req.result;
-        if(!db.objectStoreNames.contains(STORE)){db.close();reject(new Error('Formato inesperado no banco de saves do Hollow Knight.'));return;}
+        if(!db.objectStoreNames.contains(STORE)){
+          db.close();
+          reject(new Error('O banco de saves do Hollow Knight não contém FILE_DATA.'));
+          return;
+        }
         resolve(db);
       };
-      req.onerror=function(){reject(req.error);};
+      req.onerror=function(){reject(req.error||new Error('Não foi possível abrir os saves do Hollow Knight.'));};
+    });
+  }
+  function findSaveRoot(keys, values) {
+    var candidates=[];
+    for(var i=0;i<keys.length;i++){
+      var key=keys[i];
+      if(typeof key!=='string'||!key.endsWith('/user1.dat')) continue;
+      var root=key.slice(0,-'user1.dat'.length);
+      var sharedIndex=keys.indexOf(root+'shared.dat');
+      var user=values[i], shared=sharedIndex>=0?values[sharedIndex]:null;
+      if(!user||!user.contents||!shared||!shared.contents) continue;
+      candidates.push({root:root,timestamp:Number(user.timestamp)||0});
+    }
+    candidates.sort(function(a,b){return b.timestamp-a.timestamp;});
+    if(!candidates.length) throw new Error('Não foi encontrado um slot do Hollow Knight (user1.dat e shared.dat) no banco /idbfs.');
+    return candidates[0].root;
+  }
+  async function readSnapshot(db) {
+    return await new Promise(function(resolve,reject){
+      var tx=db.transaction(STORE,'readonly'), store=tx.objectStore(STORE);
+      var keysReq=store.getAllKeys(), valuesReq=store.getAll();
+      tx.oncomplete=function(){resolve({keys:keysReq.result,values:valuesReq.result});};
+      tx.onerror=function(){reject(tx.error);};
+      tx.onabort=function(){reject(tx.error||new Error('Falha ao ler o armazenamento do Hollow Knight.'));};
     });
   }
   async function readFiles() {
     var db=await openSaveDB();
     try {
-      return await new Promise(function(resolve,reject){
-        var tx=db.transaction(STORE,'readonly'), store=tx.objectStore(STORE);
-        var keys=store.getAllKeys(), values=store.getAll();
-        tx.oncomplete=function(){
-          var files=[];
-          for(var i=0;i<keys.result.length;i++){
-            var key=keys.result[i], value=values.result[i];
-            if(typeof key!=='string'||key.indexOf(ROOT)!==0||!value||!value.contents) continue;
-            var bytes=value.contents instanceof ArrayBuffer?new Uint8Array(value.contents):
-              value.contents instanceof Uint8Array?value.contents:null;
-            if(!bytes||!bytes.length) continue;
-            files.push({path:key.slice(ROOT.length),timestamp:Number(value.timestamp)||Date.now(),
-              mode:Number(value.mode)||33206,data:toBase64(bytes)});
-          }
-          resolve(files);
-        };
-        tx.onerror=function(){reject(tx.error);};
-        tx.onabort=function(){reject(tx.error||new Error('Falha ao ler os saves.'));};
-      });
+      var snapshot=await readSnapshot(db);
+      var root=findSaveRoot(snapshot.keys,snapshot.values);
+      var files=[];
+      for(var i=0;i<snapshot.keys.length;i++){
+        var key=snapshot.keys[i], value=snapshot.values[i];
+        if(typeof key!=='string'||key.indexOf(root)!==0) continue;
+        var relative=key.slice(root.length);
+        if(!relative||relative.indexOf('/')!==-1||!value||!value.contents) continue;
+        var bytes=value.contents instanceof ArrayBuffer?new Uint8Array(value.contents):
+          ArrayBuffer.isView(value.contents)?new Uint8Array(value.contents.buffer,value.contents.byteOffset,value.contents.byteLength):null;
+        if(!bytes||!bytes.length) continue;
+        files.push({path:relative,timestamp:Number(value.timestamp)||Date.now(),
+          mode:Number(value.mode)||33206,data:toBase64(bytes)});
+      }
+      if(!files.some(function(file){return file.path==='user1.dat';})||
+         !files.some(function(file){return file.path==='shared.dat';}))
+        throw new Error('Os arquivos principais do progresso do Hollow Knight não foram encontrados.');
+      return {root:root,files:files};
     } finally { db.close(); }
   }
   window.frivPlusSaveAdapter={
     exportSave:async function(){
-      var files=await readFiles();
-      if(!files.length) throw new Error('O Hollow Knight ainda não possui arquivos de progresso. Crie um slot dentro do jogo primeiro.');
-      return {gameId:GAME_ID,format:FORMAT,version:VERSION,encoding:'base64',storage:'unity-idbfs',files:files};
+      var snapshot=await readFiles();
+      return {gameId:GAME_ID,format:FORMAT,version:VERSION,encoding:'base64',
+        storage:'unity-idbfs',files:snapshot.files};
     },
     importSave:async function(data){
       if(!data||data.gameId!==GAME_ID||data.format!==FORMAT||data.version!==VERSION||
@@ -386,20 +409,28 @@
           throw new Error('O arquivo de salvamento contém um caminho inválido.');
         var bytes=fromBase64(file.data);
         if(!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
-        return {key:ROOT+file.path,value:{timestamp:Number(file.timestamp)||Date.now(),
+        return {path:file.path,value:{timestamp:Number(file.timestamp)||Date.now(),
           mode:Number(file.mode)||33206,contents:bytes.buffer}};
       });
+      if(!prepared.some(function(file){return file.path==='user1.dat';})||
+         !prepared.some(function(file){return file.path==='shared.dat';}))
+        throw new Error('O salvamento não contém os arquivos principais do Hollow Knight.');
       var db=await openSaveDB();
       try {
+        var snapshot=await readSnapshot(db);
+        var root=findSaveRoot(snapshot.keys,snapshot.values);
         await new Promise(function(resolve,reject){
-          var tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE), keys=store.getAllKeys();
-          keys.onsuccess=function(){
-            keys.result.forEach(function(key){if(typeof key==='string'&&key.indexOf(ROOT)===0) store.delete(key);});
-            prepared.forEach(function(file){store.put(file.value,file.key);});
-          };
+          var tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE);
+          snapshot.keys.forEach(function(key){
+            if(typeof key==='string'&&key.indexOf(root)===0){
+              var relative=key.slice(root.length);
+              if(relative&&relative.indexOf('/')===-1) store.delete(key);
+            }
+          });
+          prepared.forEach(function(file){store.put(file.value,root+file.path);});
           tx.oncomplete=resolve;
           tx.onerror=function(){reject(tx.error);};
-          tx.onabort=function(){reject(tx.error||new Error('Falha ao gravar os saves.'));};
+          tx.onabort=function(){reject(tx.error||new Error('Falha ao restaurar os saves.'));};
         });
       } finally { db.close(); }
       return {reloadRequired:true};
