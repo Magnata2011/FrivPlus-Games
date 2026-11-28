@@ -495,7 +495,7 @@
     exportSave:async function(){
       var snapshot=await readFiles();
       return {gameId:GAME_ID,format:FORMAT,version:VERSION,encoding:'base64',
-        storage:'unity-idbfs',files:snapshot.files};
+        storage:'unity-idbfs',root:snapshot.root,files:snapshot.files};
     },
     importSave:async function(data){
       if(!data||data.gameId!==GAME_ID||data.format!==FORMAT||data.version!==VERSION||
@@ -513,18 +513,29 @@
       if(!prepared.some(function(file){return file.path==='user1.dat';})||
          !prepared.some(function(file){return file.path==='shared.dat';}))
         throw new Error('O salvamento não contém os arquivos principais do Hollow Knight.');
+      // O caminho de persistência do Unity é estável para esta build.
+      // Saves antigos (sem root) usam o diretório conhecido deste port.
+      var root=typeof data.root==='string'&&/^\\/[A-Za-z0-9_-]{1,128}\\/$/.test(data.root)
+        ? data.root : null;
       var db=await openSaveDB();
       try {
         var snapshot=await readSnapshot(db);
-        var root=findSaveRoot(snapshot.keys,snapshot.values);
+        if(!root){
+          try { root=findSaveRoot(snapshot.keys,snapshot.values); }
+          catch(_){ root='/24ff6bc1922ab38a87f455c253fdc826/'; }
+        }
         await new Promise(function(resolve,reject){
           var tx=db.transaction(STORE,'readwrite'), store=tx.objectStore(STORE);
+          // Remove somente os arquivos do slot que será substituído.
           snapshot.keys.forEach(function(key){
             if(typeof key==='string'&&key.indexOf(root)===0){
               var relative=key.slice(root.length);
               if(relative&&relative.indexOf('/')===-1) store.delete(key);
             }
           });
+          // O IDBFS precisa do registro do diretório pai para montar os arquivos
+          // mesmo quando este navegador ainda não possui nenhum save local.
+          store.put({timestamp:new Date(),mode:16895},root.slice(0,-1));
           prepared.forEach(function(file){store.put(file.value,root+file.path);});
           tx.oncomplete=resolve;
           tx.onerror=function(){reject(tx.error);};
