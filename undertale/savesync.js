@@ -436,18 +436,16 @@
 
     scanInProgress = true;
     try {
-      var records = await readAllRecords();
-      if (!records.length) return;
-
       try {
         await flushGameFilesystem();
       } catch (error) {
         logWarning('Falha ao sincronizar durante a verificação automática de saves.', error);
       }
 
-      // Read again after the flush so the fingerprint represents the newest
+      // Read after the flush so the fingerprint represents the newest
       // committed version of the Emscripten filesystem.
-      records = await readAllRecords();
+      var records = await readAllRecords();
+      if (!records.length) return;
       var saveData = createSaveData(records);
       var fingerprint = fingerprintSaveData(saveData);
 
