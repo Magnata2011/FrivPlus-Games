@@ -21,20 +21,19 @@ A restauração substitui os registros dos bancos incluídos no backup. Faça um
 
 ## Sincronização com a conta FrivPlus
 
-O pacote já oferece uma ponte `postMessage` para o site hospedeiro. A ponte não contém chaves Supabase, tokens ou endpoints inventados. Para sincronização automática entre dispositivos, o site FrivPlus ainda precisa receber os backups e armazená-los em um bucket privado do Supabase usando a sessão autenticada do próprio usuário.
+O gerenciador agora implementa diretamente o adaptador padrão `window.frivPlusSaveAdapter` usado pelo player do FrivPlus. Não há chaves Supabase, tokens ou `service_role` dentro do Minecraft.
 
-A ponte aceita mensagens apenas da produção `https://frivplus.vercel.app` e de previews Vercel cujo hostname comece com `frivplus-` e termine com `-magnata9.vercel.app`.
+O fluxo é:
 
-### Protocolo da ponte
+1. O jogo mantém os mundos no IndexedDB e as configurações/perfis relevantes no `localStorage`.
+2. Em um checkpoint automático ou ao clicar em **Salvar progresso**, o adaptador exporta esses dados, compacta o snapshot com gzip quando o navegador oferece `CompressionStream` e o empacota em um objeto JSON compatível com `game_saves`.
+3. O player do FrivPlus envia o arquivo para o bucket privado `game-saves` usando a infraestrutura já existente, incluindo upload resumível para arquivos maiores.
+4. Ao restaurar um salvamento da conta, o player baixa o snapshot e envia uma mensagem `frivplus:restore-request`; o próprio gerenciador descompacta, valida e restaura os bancos do Minecraft.
+5. O monitor automático usa um fingerprint leve do armazenamento para detectar mudanças sem reconstruir o backup completo a cada intervalo. O backup completo só é exportado quando detecta uma mudança.
 
-- O iframe envia `frivplus:mc1206:ready` ao carregar.
-- O site pode solicitar um backup enviando ao iframe:
-  `{"type":"frivplus:mc1206:backup:export","requestId":"identificador-opcional"}`
-- O iframe responde com `frivplus:mc1206:backup:export-result`, contendo `filename`, `mimeType` e `buffer` (ArrayBuffer transferível).
-- Para restaurar, o site envia `frivplus:mc1206:backup:import` com `filename`, `mimeType` e `buffer` (ArrayBuffer). O jogo pede confirmação antes de substituir dados.
-- O iframe responde com `frivplus:mc1206:backup:import-result` ou `frivplus:mc1206:backup:error`.
+A ponte só responde quando o evento vem do player pai confiável: a produção `https://frivplus.vercel.app` ou previews Vercel cujo hostname comece com `frivplus-` e termine com `-magnata9.vercel.app`. O protocolo padrão usa `frivplus:save-request`, `frivplus:save-response`, `frivplus:restore-request`, `frivplus:restore-response` e `frivplus:auto-save`.
 
-O site deve conferir `event.origin`, `event.source`, o usuário autenticado e o tamanho/formato do arquivo antes de salvar ou restaurar. Nunca coloque a `service_role` do Supabase dentro do cliente do jogo. O painel local de backup funciona sem essa integração, mas não envia arquivos para a nuvem sozinho.
+O armazenamento de nuvem continua com limite de 100 MiB por arquivo. O adaptador não afirma sucesso silencioso: erros de exportação, restauração ou sincronização são devolvidos ao player para que o usuário veja o estado real.
 
 ## Limites conhecidos
 
