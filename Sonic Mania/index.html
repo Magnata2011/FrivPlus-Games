@@ -296,7 +296,7 @@
             preRun: [function() {
                 // Cloud saves are injected before the game runtime starts.
                 try {
-                    var cloudSave = sessionStorage.getItem('frivplus:sonic-mania:restore');
+                    var cloudSave = sessionStorage.getItem('frivplus:' + GAME_ID + ':restore');
                     if (cloudSave) {
                         var payload = JSON.parse(cloudSave);
                         if (payload && payload.format === 'frivplus-sonic-mania-save' &&
@@ -306,7 +306,7 @@
                             var bytes = new Uint8Array(binary.length);
                             for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
                             FS.writeFile('/SaveData.bin', bytes);
-                            sessionStorage.removeItem('frivplus:sonic-mania:restore');
+                            sessionStorage.removeItem('frivplus:' + GAME_ID + ':restore');
                             console.info('FrivPlus cloud save loaded.');
                         }
                     }
@@ -387,6 +387,7 @@
     <script>
         (function () {
             'use strict';
+            var GAME_ID = 'sonic-mania';
             var FORMAT = 'frivplus-sonic-mania-save';
             var VERSION = 1;
             var readyPromise = null;
@@ -436,6 +437,7 @@
                     var bytes = FS.readFile('/SaveData.bin');
                     if (!bytes || !bytes.length) throw new Error('O arquivo de progresso do Sonic Mania está vazio.');
                     return {
+                        gameId: GAME_ID,
                         format: FORMAT,
                         version: VERSION,
                         encoding: 'base64',
@@ -445,7 +447,7 @@
                 },
                 importSave: async function (saveData) {
                     await waitForGame();
-                    if (!saveData || saveData.format !== FORMAT || saveData.version !== VERSION ||
+                    if (!saveData || (saveData.gameId && saveData.gameId !== GAME_ID) || saveData.format !== FORMAT || saveData.version !== VERSION ||
                         saveData.encoding !== 'base64' || typeof saveData.data !== 'string') {
                         throw new Error('Este arquivo não é um salvamento compatível do Sonic Mania.');
                     }
@@ -455,7 +457,7 @@
                     if (!bytes.length) throw new Error('O arquivo de salvamento está vazio.');
                     // Emscripten reads SaveData.bin during startup, so stage the cloud
                     // payload in sessionStorage and restart the game to apply it.
-                    sessionStorage.setItem('frivplus:sonic-mania:restore', JSON.stringify(saveData));
+                    sessionStorage.setItem('frivplus:' + GAME_ID + ':restore', JSON.stringify(saveData));
                     return { reloadRequired: true };
                 }
             };
@@ -463,13 +465,14 @@
             window.addEventListener('message', async function (event) {
                 if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
                 var message = event.data;
-                if (typeof message.requestId !== 'string') return;
+                if (message.gameId !== GAME_ID || typeof message.requestId !== 'string') return;
 
                 if (message.type === 'frivplus:save-request') {
                     try {
                         var saveData = await window.frivPlusSaveAdapter.exportSave();
                         window.parent.postMessage({
                             type: 'frivplus:save-response',
+                            gameId: GAME_ID,
                             requestId: message.requestId,
                             slotName: 'Principal',
                             saveData: saveData
@@ -488,6 +491,7 @@
                         await window.frivPlusSaveAdapter.importSave(message.saveData);
                         window.parent.postMessage({
                             type: 'frivplus:restore-response',
+                            gameId: GAME_ID,
                             requestId: message.requestId,
                             success: true
                         }, event.origin);
