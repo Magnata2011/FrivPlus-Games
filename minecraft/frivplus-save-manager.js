@@ -560,6 +560,9 @@
   const autoSaveState = {
     timer: null,
     running: false,
+    armed: false,
+    arming: false,
+    interactionSeen: false,
     lastFingerprint: null,
     pendingFingerprint: null,
     pendingMutationVersion: null,
@@ -594,6 +597,9 @@
   };
 
   const markLocalSaveDirty = () => {
+    // Ignore writes made while the game is booting. Autosave is armed only
+    // after the player interacts with the game and a fresh baseline is captured.
+    if (!autoSaveState.armed) return;
     mutationVersion += 1;
     localStorage.setItem(DIRTY_KEY, String(Date.now()));
     if (!autoSaveState.pendingFingerprint) autoSaveState.lastFingerprint = null;
@@ -734,7 +740,7 @@
   };
 
   const scanForAutomaticSave = async () => {
-    if (!cloudSyncResolved || autoSaveState.running || autoSaveState.pendingFingerprint) return;
+    if (!cloudSyncResolved || !autoSaveState.armed || autoSaveState.running || autoSaveState.pendingFingerprint) return;
     autoSaveState.running = true;
     try {
       const fingerprint = await getAutoSaveFingerprint();
@@ -751,9 +757,35 @@
     }
   };
 
+  const armAutoSaveAfterUserInteraction = async () => {
+    if (!cloudSyncResolved || !autoSaveState.interactionSeen ||
+        autoSaveState.armed || autoSaveState.arming) return;
+
+    autoSaveState.arming = true;
+    try {
+      // Establish the baseline after the user's first interaction. Any writes
+      // performed by the initial game boot are therefore never uploaded.
+      autoSaveState.lastFingerprint = await getAutoSaveFingerprint();
+      autoSaveState.armed = true;
+      document.removeEventListener("pointerdown", handleAutoSaveUserInteraction, true);
+      document.removeEventListener("keydown", handleAutoSaveUserInteraction, true);
+    } catch (error) {
+      console.warn("[FrivPlus Minecraft] Não foi possível iniciar o monitor de progresso:", error);
+    } finally {
+      autoSaveState.arming = false;
+    }
+  };
+
+  const handleAutoSaveUserInteraction = () => {
+    autoSaveState.interactionSeen = true;
+    void armAutoSaveAfterUserInteraction();
+  };
+
   const startAutoSaveMonitor = () => {
     if (autoSaveState.timer) return;
     installAutoSaveChangeHooks();
+    document.addEventListener("pointerdown", handleAutoSaveUserInteraction, true);
+    document.addEventListener("keydown", handleAutoSaveUserInteraction, true);
     window.setTimeout(scanForAutomaticSave, 6000);
     autoSaveState.timer = window.setInterval(scanForAutomaticSave, AUTO_SAVE_INTERVAL_MS);
   };
@@ -874,6 +906,9 @@
       try {
         autoSaveState.lastFingerprint = localStorage.getItem(MERGE_PENDING_KEY) === "true" ? null : await getAutoSaveFingerprint();
       } catch (_) {}
+      // If the player interacted while cloud reconciliation was running,
+      // arm autosave now; otherwise wait for the first actual interaction.
+      if (autoSaveState.interactionSeen) void armAutoSaveAfterUserInteraction();
       return;
     }
 
