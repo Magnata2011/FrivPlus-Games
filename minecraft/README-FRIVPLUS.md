@@ -13,7 +13,7 @@ Dentro do FrivPlus, o adaptador integra o jogo ao sistema de salvamentos da cont
 - usa o player FrivPlus para transferir snapshots pela API autenticada e pelo bucket privado `game-saves`;
 - permite recuperar os mundos vinculados à conta em outro navegador/dispositivo.
 
-O formato da nuvem é `frivplus-minecraft-cloud` e contém um backup `frivplus-minecraft-backup` compactado. Dados binários e estruturas suportadas pelo IndexedDB (ArrayBuffer, typed arrays, Blob, Date, Map, Set, BigInt e valores indefinidos) são codificados com marcadores de tipo.
+O formato atual da nuvem é um arquivo binário gzip (`application/gzip`) contendo o backup `frivplus-minecraft-backup` em JSON. A exportação escreve o JSON em fluxo e o compacta diretamente, sem montar uma única string JSON/Base64 gigante. Isso reduz picos de memória e elimina a cópia Base64 externa. Dados binários e estruturas suportadas pelo IndexedDB (ArrayBuffer, typed arrays, Blob, Date, Map, Set, BigInt e valores indefinidos) continuam codificados com marcadores de tipo. Salvamentos antigos no envelope JSON/Base64 continuam aceitos na restauração.
 
 ## Como a sincronização funciona
 
@@ -25,7 +25,7 @@ O formato da nuvem é `frivplus-minecraft-cloud` e contém um backup `frivplus-m
 
 Quando existem mundos locais e um snapshot da nuvem sem um histórico de sincronização em comum, a restauração usa mesclagem conservadora: os registros existentes no dispositivo são preservados e registros ausentes são importados da nuvem. O resultado combinado é então enviado à conta. Quando não existem dados locais, ou quando a nuvem é mais recente sem alterações locais pendentes, a cópia da conta é restaurada normalmente.
 
-A compactação, descompactação, serialização e gravação da sincronização em nuvem rodam em `frivplus-save-worker.js`, reduzindo o trabalho pesado na thread principal. O download e a gravação no armazenamento do navegador ainda dependem da rede e do dispositivo.
+A serialização em fluxo, compactação, descompactação e gravação da sincronização em nuvem rodam em `frivplus-save-worker.js`, reduzindo o trabalho pesado na thread principal. O bucket privado aceita `application/json` (jogos existentes) e `application/gzip` (Minecraft). O download e a gravação no armazenamento do navegador ainda dependem da rede e do dispositivo.
 
 ## Backup manual
 
