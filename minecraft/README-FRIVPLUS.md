@@ -2,13 +2,13 @@
 
 ## Salvamento local e sincronização na nuvem
 
-O cliente mantém o formato nativo do EaglercraftX: mundos no IndexedDB (`worlds`) e dados de perfil/configuração nas chaves locais do jogo. Não é criado um banco paralelo para os mundos.
+O cliente mantém o formato nativo do EaglercraftX: mundos e outros dados do jogo são lidos diretamente dos bancos IndexedDB existentes na origem dedicada do Minecraft, e os dados de perfil/configuração são lidos das chaves locais do jogo. Como o EaglercraftX pode variar o nome do banco entre builds, a integração não depende mais de uma lista fixa como `worlds`. Bancos identificados como internos do FrivPlus ou do Supabase são excluídos.
 
 Dentro do FrivPlus, o adaptador integra o jogo ao sistema de salvamentos da conta:
 - ignora gravações feitas durante a inicialização do jogo;
 - só habilita checkpoints automáticos depois da primeira interação do jogador e de capturar uma referência do estado atual;
 - depois disso, detecta alterações reais no armazenamento e agenda checkpoints automáticos;
-- cria snapshots versionados dos bancos de mundos e dos dados de perfil;
+- cria snapshots versionados de todos os bancos IndexedDB do jogo e dos dados de perfil;
 - compacta e restaura snapshots em um Web Worker, fora da thread principal;
 - usa o player FrivPlus para transferir snapshots pela API autenticada e pelo bucket privado `game-saves`;
 - permite recuperar os mundos vinculados à conta em outro navegador/dispositivo.
