@@ -8,7 +8,8 @@
   const GAME_ID = "minecraft";
   const MAX_CLOUD_JSON_BYTES = 100 * 1024 * 1024;
   const AUTO_SAVE_INTERVAL_MS = 8000;
-  const GAME_DATABASE_NAMES = new Set(["worlds", "resourcepacks", "resource_packs"]);
+  // O EaglercraftX pode usar nomes de IndexedDB diferentes entre builds. Como o jogo roda em uma origem dedicada, incluímos todos os bancos dessa origem, exceto bancos próprios do FrivPlus/Supabase.
+  const isGameDatabaseName = (name) => typeof name === "string" && /^[a-z0-9._-]{1,128}$/i.test(name) && !/(?:frivplus|supabase)/i.test(name);
   const STORAGE_KEY_PATTERN = /(?:eaglercraft|minecraft)/i;
   const TRUSTED_PARENT_ORIGINS = new Set(["https://frivplus.vercel.app"]);
   const LAST_SYNC_KEY = "frivplus:minecraft:last-synced-at";
@@ -176,7 +177,7 @@
     }
     const databases = await indexedDB.databases();
     return databases
-      .filter((database) => database.name && GAME_DATABASE_NAMES.has(database.name.toLowerCase()))
+      .filter((database) => isGameDatabaseName(database.name))
       .map((database) => ({ name: database.name, version: database.version || 1 }));
   };
 
@@ -495,7 +496,7 @@
   };
 
   const restoreDatabase = async (snapshot) => {
-    if (!snapshot || !GAME_DATABASE_NAMES.has(String(snapshot.name).toLowerCase()) || !Array.isArray(snapshot.stores)) {
+    if (!snapshot || !isGameDatabaseName(snapshot.name) || !Array.isArray(snapshot.stores)) {
       throw new Error("O backup contém um banco de dados não permitido ou inválido.");
     }
     const db = await openForRestore(snapshot);
@@ -619,7 +620,7 @@
           try {
             const transaction = this.transaction;
             const name = transaction && transaction.db && transaction.db.name;
-            if (name && GAME_DATABASE_NAMES.has(name.toLowerCase()) &&
+            if (isGameDatabaseName(name) &&
                 transaction.mode === "readwrite" && !watchedTransactions.has(transaction)) {
               watchedTransactions.add(transaction);
               transaction.addEventListener("complete", markLocalSaveDirty, { once: true });
