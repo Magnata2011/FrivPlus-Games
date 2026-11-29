@@ -52,7 +52,7 @@ async function exportSave(profile){
  const stream=new ReadableStream({
   start(controller){
    const iterator=(async function*(){yield* backupJsonChunks(profile);})();
-   const pump=async()=>{try{const next=await iterator.next();if(next.done){controller.close();return;}controller.enqueue(new TextEncoder().encode(next.value));await pump();}catch(error){controller.error(error);}};
+   const pump=async()=>{try{while(true){const next=await iterator.next();if(next.done){controller.close();return;}controller.enqueue(new TextEncoder().encode(next.value));}}catch(error){controller.error(error);}};
    void pump();
   }
  });
