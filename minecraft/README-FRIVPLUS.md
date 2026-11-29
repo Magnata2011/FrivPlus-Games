@@ -5,7 +5,9 @@
 O cliente mantém o formato nativo do EaglercraftX: mundos no IndexedDB (`worlds`) e dados de perfil/configuração nas chaves locais do jogo. Não é criado um banco paralelo para os mundos.
 
 Dentro do FrivPlus, o adaptador integra o jogo ao sistema de salvamentos da conta:
-- detecta alterações no armazenamento e agenda checkpoints automáticos;
+- ignora gravações feitas durante a inicialização do jogo;
+- só habilita checkpoints automáticos depois da primeira interação do jogador e de capturar uma referência do estado atual;
+- depois disso, detecta alterações reais no armazenamento e agenda checkpoints automáticos;
 - cria snapshots versionados dos bancos de mundos e dos dados de perfil;
 - compacta e restaura snapshots em um Web Worker, fora da thread principal;
 - usa o player FrivPlus para transferir snapshots pela API autenticada e pelo bucket privado `game-saves`;
