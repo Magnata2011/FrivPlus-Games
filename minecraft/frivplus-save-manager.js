@@ -317,8 +317,8 @@
   const createCloudSaveFile = async () => {
     const result = await runSaveWorker("export", { profileStorage: exportProfileStorage() });
     const saveFile = result && result.saveFile;
-    if (!(saveFile instanceof Blob) || saveFile.type !== "application/json") {
-      throw new Error("O worker não retornou um arquivo de salvamento válido do Minecraft.");
+    if (!(saveFile instanceof Blob) || saveFile.type !== "application/gzip") {
+      throw new Error("O worker não retornou um backup gzip válido do Minecraft.");
     }
     if (saveFile.size > MAX_CLOUD_JSON_BYTES) {
       throw new Error("O salvamento do Minecraft ultrapassa o limite atual de 100 MB da nuvem.");
