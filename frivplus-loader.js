@@ -184,12 +184,46 @@
     catch(error){state.active=Math.max(0,state.active-1);scheduleHideCheck();throw error;}
   };
 
+  const nativeFetch=window.fetch.bind(window);
+  window.fetch=async function(...args){
+    state.active+=1;
+    let finished=false;
+    const finish=()=>{
+      if(finished)return;
+      finished=true;
+      state.active=Math.max(0,state.active-1);
+      scheduleHideCheck();
+    };
+    try{
+      const response=await nativeFetch(...args);
+      try{
+        const copy=response.clone();
+        if(!copy.body){finish();return response;}
+        const reader=copy.body.getReader();
+        (async()=>{
+          try{
+            while(true){
+              const {done,value}=await reader.read();
+              if(done)break;
+              if(value)countBytes(value.byteLength);
+            }
+          }catch{}
+          finally{finish();}
+        })();
+      }catch{finish();}
+      return response;
+    }catch(error){
+      finish();
+      throw error;
+    }
+  };
+
   if("PerformanceObserver" in window){
     try{
       const resourceObserver=new PerformanceObserver((list)=>{
         for(const entry of list.getEntries()){
           const resource=entry;
-          if(resource.initiatorType==="xmlhttprequest")continue;
+          if(resource.initiatorType==="xmlhttprequest"||resource.initiatorType==="fetch")continue;
           const key=resource.name+"|"+resource.startTime+"|"+resource.duration;
           if(seenResources.has(key))continue;
           seenResources.add(key);
