@@ -123,10 +123,21 @@
     window.setTimeout(()=>{if(overlay)overlay.remove();},420);
   }
 
+  function cancelHideCheck() {
+    if(hideTimer) {
+      window.clearTimeout(hideTimer);
+      hideTimer=0;
+    }
+  }
+
   function scheduleHideCheck() {
-    if(!pageLoaded||state.active>0||Number.isFinite(state.unityProgress)) return;
-    window.clearTimeout(hideTimer);
-    hideTimer=window.setTimeout(hideLoader,850);
+    if(!pageLoaded||state.active>0||Number.isFinite(state.unityProgress)||hideTimer) return;
+    // Do not restart this timer on every progress tick: otherwise non-Unity
+    // games keep the overlay forever even after every request has finished.
+    hideTimer=window.setTimeout(()=>{
+      hideTimer=0;
+      if(pageLoaded&&state.active===0&&!Number.isFinite(state.unityProgress)) hideLoader();
+    },1000);
   }
 
   function wrapUnity(fn) {
@@ -167,6 +178,7 @@
   const xhrState=new WeakMap();
   const nativeXhrSend=XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send=function(...args){
+    cancelHideCheck();
     state.active+=1;
     xhrState.set(this,{last:0});
     this.addEventListener("progress",(event)=>{
@@ -186,6 +198,7 @@
 
   const nativeFetch=window.fetch.bind(window);
   window.fetch=async function(...args){
+    cancelHideCheck();
     state.active+=1;
     let finished=false;
     const finish=()=>{
