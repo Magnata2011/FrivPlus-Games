@@ -254,6 +254,8 @@
                 const blob = await file.async("blob");
                 const url = URL.createObjectURL(blob);
                 map.set(files[i], url);
+                // O runtime solicita os recursos pelo nome do arquivo, sem a pasta do ZIP.
+                map.set(files[i].split('/').pop(), url);
                 updateProgress('BOOTING UP ARCHIVE...', Math.floor(((i + 1) / totalFiles / 2) * 100 + 50));
             }
         }
