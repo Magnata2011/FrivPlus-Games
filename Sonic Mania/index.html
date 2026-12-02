@@ -3,7 +3,6 @@
 <!doctype html>
 <html lang="en-us">
 <head>
-    <script src="https://cdn.jsdelivr.net/gh/Magnata2011/FrivPlus-Games@main/frivplus-loader.js"></script>
     <meta charset="utf-8" />
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
@@ -235,6 +234,36 @@
     </div>
 
     <script type="text/javascript">
+        // Reaproveita a tela e o CSS nativos do Sonic Mania.
+        // Conta os bytes recebidos dos 14 fragmentos de Data.data.
+        var sonicDownloadedBytes = 0;
+        var sonicExpectedBytes = 208368695;
+        var nativeFetch = window.fetch.bind(window);
+
+        window.fetch = function(input, init) {
+            return nativeFetch(input, init).then(function(response) {
+                var requestUrl = typeof input === 'string' ? input : (input && input.url);
+                if (requestUrl && /Data\\.data\\.part\\d+$/.test(requestUrl) && response.ok && response.body) {
+                    var reader = response.clone().body.getReader();
+                    (function readChunk() {
+                        reader.read().then(function(result) {
+                            if (result.done) return;
+                            sonicDownloadedBytes += result.value.byteLength;
+                            var downloadedMB = (sonicDownloadedBytes / 1048576).toFixed(1);
+                            var totalMB = (sonicExpectedBytes / 1048576).toFixed(1);
+                            var downloadProgress = Math.min(60, (sonicDownloadedBytes / sonicExpectedBytes) * 60);
+                            if (mbText) mbText.textContent = downloadedMB + 'MB of ' + totalMB + 'MB';
+                            if (loadingBar) loadingBar.style.width = downloadProgress + '%';
+                            readChunk();
+                        }).catch(function(error) {
+                            console.warn('Não foi possível acompanhar o download do Sonic Mania:', error);
+                        });
+                    })();
+                }
+                return response;
+            });
+        };
+
         var loadingBar = document.getElementById('loading-bar');
         var loadingText = document.getElementById('loading-text');
         var mbText = document.getElementById('mb-text');
@@ -343,11 +372,10 @@
                 if (m) {
                     var loaded = parseFloat(m[2]);
                     var total = parseFloat(m[4]);
-                    var percent = Math.round((loaded / total) * 100);
-                    var currentMB = (percent / 100 * totalSizeMB).toFixed(1);
+                    var percent = Math.round(65 + (loaded / total) * 35);
 
                     loadingBar.style.width = percent + '%';
-                    mbText.textContent = currentMB + 'MB of ' + totalSizeMB.toFixed(1) + 'MB';
+                    mbText.textContent = (sonicDownloadedBytes / 1048576).toFixed(1) + 'MB of ' + (sonicExpectedBytes / 1048576).toFixed(1) + 'MB';
 
                     if (percent < 20) loadingText.textContent = "getting jsdlivr stuff";
                     else if (percent < 60) loadingText.textContent = "downloading game data...";
@@ -355,14 +383,7 @@
                     else loadingText.textContent = "almost there...";
 
                 } else if (text.startsWith('Downloading part')) {
-                    var match = text.match(/(\d+)\/(\d+)/);
-                    if (match) {
-                        var p = Math.round((parseInt(match[1]) / parseInt(match[2])) * 60);
-                        loadingBar.style.width = p + '%';
-                        var currentMB = (p / 100 * totalSizeMB).toFixed(1);
-                        mbText.textContent = currentMB + 'MB of ' + totalSizeMB.toFixed(1) + 'MB';
-                        loadingText.textContent = text;
-                    }
+                    loadingText.textContent = text;
                 } else if (text === 'Assembling Data.data...') {
                     loadingBar.style.width = '65%';
                     loadingText.textContent = "combining stuff";
