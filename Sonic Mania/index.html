@@ -293,9 +293,6 @@
             }
         };
 
-        // Shared by Module.preRun and the FrivPlus save adapter.
-        var GAME_ID = 'sonic-mania';
-
         var Module = {
             preRun: [function() {
                 // Cloud saves are injected before the game runtime starts.
@@ -512,7 +509,7 @@
             });
         })();
     </script>
-    <script src="Data.js"></script>
+    <script src="https://cdn.jsdelivr.net/gh/UGBONTOP/Sonic-Mania-InYourBrowser@main/Data.js"></script>
     <script async type="text/javascript" src="https://cdn.jsdelivr.net/gh/UGBONTOP/Sonic-Mania-InYourBrowser@refs/heads/main/RSDKv5U.js"></script>
 </body>
 </html>
