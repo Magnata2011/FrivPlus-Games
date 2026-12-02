@@ -1,12 +1,16 @@
-var Module = typeof Module != 'undefined' ? Module : {};
+// FrivPlus-patched Sonic Mania package loader.
+// Retries transient CDN failures and reports a useful error instead of silently
+// leaving Emscripten waiting on unresolved run dependencies.
+var Module = typeof Module !== 'undefined' ? Module : {};
+if (!Module.expectedDataFileDownloads) Module.expectedDataFileDownloads = 0;
+Module.expectedDataFileDownloads++;
 
-if (!Module['expectedDataFileDownloads']) Module['expectedDataFileDownloads'] = 0;
-Module['expectedDataFileDownloads']++;
 (() => {
-  var isPthread = typeof ENVIRONMENT_IS_PTHREAD != 'undefined' && ENVIRONMENT_IS_PTHREAD;
-  var isWasmWorker = typeof ENVIRONMENT_IS_WASM_WORKER != 'undefined' && ENVIRONMENT_IS_WASM_WORKER;
+  var isPthread = typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD;
+  var isWasmWorker = typeof ENVIRONMENT_IS_WASM_WORKER !== 'undefined' && ENVIRONMENT_IS_WASM_WORKER;
   if (isPthread || isWasmWorker) return;
-  var isNode = globalThis.process && globalThis.process.versions && globalThis.process.versions.node && globalThis.process.type != 'renderer';
+  var isNode = globalThis.process && globalThis.process.versions &&
+    globalThis.process.versions.node && globalThis.process.type !== 'renderer';
 
   async function loadPackage(metadata) {
     var PACKAGE_NAME = 'Data.data';
@@ -14,103 +18,118 @@ Module['expectedDataFileDownloads']++;
     var BASE_URL = 'https://cdn.jsdelivr.net/gh/UGBONTOP/Sonic-Mania-InYourBrowser@main/';
 
     async function fetchPart(partIndex) {
-      var partName = `Data.data.part${partIndex}`;
+      var partName = 'Data.data.part' + partIndex;
       var url = BASE_URL + partName;
+      if (isNode) return new Uint8Array(require('fs').readFileSync(partName));
 
-      if (isNode) {
-        var contents = require('fs').readFileSync(partName);
-        return new Uint8Array(contents);
-      }
+      var lastError;
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        var controller = new AbortController();
+        var timeout = setTimeout(() => controller.abort(), 60000);
+        try {
+          Module.setStatus && Module.setStatus(
+            'Downloading part ' + (partIndex + 1) + '/' + NUM_PARTS +
+            (attempt > 1 ? ' (tentativa ' + attempt + '/3)...' : '...')
+          );
+          var response = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+          if (!response.ok) throw new Error('HTTP ' + response.status + ' ao baixar ' + partName);
+          if (!response.body) throw new Error('Resposta sem corpo para ' + partName);
 
-      Module['setStatus'] && Module['setStatus'](`Downloading part ${partIndex + 1}/${NUM_PARTS}...`);
+          var chunks = [];
+          var reader = response.body.getReader();
+          while (true) {
+            var result = await reader.read();
+            if (result.done) break;
+            if (result.value) chunks.push(result.value);
+          }
+          var totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+          if (!totalLength) throw new Error('Parte vazia: ' + partName);
 
-      var response;
-      try {
-        response = await fetch(url);
-      } catch (e) {
-        throw new Error(`Network Error: ${url}`, { cause: e });
+          var output = new Uint8Array(totalLength);
+          var offset = 0;
+          for (var chunk of chunks) {
+            output.set(chunk, offset);
+            offset += chunk.length;
+          }
+          return output;
+        } catch (error) {
+          lastError = error;
+          if (attempt < 3) {
+            Module.setStatus && Module.setStatus(
+              'Falha temporária na parte ' + (partIndex + 1) + '. Tentando novamente...'
+            );
+            await new Promise(resolve => setTimeout(resolve, 1200 * attempt));
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
       }
-      if (!response.ok) {
-        throw new Error(`${response.status}: ${response.url}`);
-      }
-
-      const chunks = [];
-      const reader = response.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-
-      const totalLength = chunks.reduce((a, c) => a + c.length, 0);
-      const result = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        result.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return result;
+      throw new Error('Não foi possível baixar ' + partName + ' após 3 tentativas: ' +
+        (lastError && lastError.message ? lastError.message : String(lastError)));
     }
 
     async function fetchAndAssemble() {
-      const partPromises = [];
-      for (let i = 0; i < NUM_PARTS; i++) {
-        partPromises.push(fetchPart(i));
-      }
-      const parts = await Promise.all(partPromises);
-
-      const totalSize = parts.reduce((a, p) => a + p.length, 0);
-      const assembled = new Uint8Array(totalSize);
-      let offset = 0;
-      for (const part of parts) {
+      var promises = [];
+      for (var i = 0; i < NUM_PARTS; i++) promises.push(fetchPart(i));
+      var parts = await Promise.all(promises);
+      var totalSize = parts.reduce((sum, part) => sum + part.length, 0);
+      var assembled = new Uint8Array(totalSize);
+      var offset = 0;
+      for (var part of parts) {
         assembled.set(part, offset);
         offset += part.length;
       }
-
-      Module['setStatus'] && Module['setStatus']('Assembling Data.data...');
+      Module.setStatus && Module.setStatus('Assembling Data.data...');
       return assembled.buffer;
     }
 
     async function runWithFS(Module) {
-      function assert(check, msg) {
-        if (!check) throw new Error(msg);
-      }
+      var dependencies = metadata.files.map(file => 'fp ' + file.filename);
+      dependencies.forEach(name => Module.addRunDependency(name));
+      Module.addRunDependency('datafile_Data.data');
+      if (!Module.preloadResults) Module.preloadResults = {};
+      Module.preloadResults[PACKAGE_NAME] = { fromCache: false };
 
-      for (var file of metadata['files']) {
-        Module['addRunDependency'](`fp ${file['filename']}`);
-      }
-
-      async function processPackageData(arrayBuffer) {
-        assert(arrayBuffer, 'Loading data file failed.');
-        assert(arrayBuffer.constructor.name === ArrayBuffer.name, 'bad input to processPackageData ' + arrayBuffer.constructor.name);
-        var byteArray = new Uint8Array(arrayBuffer);
-        for (var file of metadata['files']) {
-          var name = file['filename'];
-          var data = byteArray.subarray(file['start'], file['end']);
-          Module['FS_createDataFile'](name, null, data, true, true, true);
-          Module['removeRunDependency'](`fp ${name}`);
+      try {
+        var arrayBuffer = await fetchAndAssemble();
+        if (!arrayBuffer || arrayBuffer.byteLength !== metadata.remote_package_size) {
+          throw new Error('Tamanho inesperado de Data.data: ' +
+            (arrayBuffer ? arrayBuffer.byteLength : 0) + ' bytes.');
         }
-        Module['removeRunDependency']('datafile_Data.data');
+        var bytes = new Uint8Array(arrayBuffer);
+        for (var file of metadata.files) {
+          var fileData = bytes.subarray(file.start, file.end);
+          Module.FS_createDataFile(file.filename, null, fileData, true, true, true);
+          Module.removeRunDependency('fp ' + file.filename);
+        }
+        Module.removeRunDependency('datafile_Data.data');
+      } catch (error) {
+        var message = 'Falha ao carregar os dados do Sonic Mania: ' +
+          (error && error.message ? error.message : String(error));
+        console.error(message, error);
+        Module.setStatus && Module.setStatus(message);
+        Module.printErr && Module.printErr(message);
+        var loadingText = document.getElementById('loading-text');
+        if (loadingText) loadingText.textContent = message;
+        var loadingScreen = document.getElementById('loading-screen');
+        if (loadingScreen) {
+          loadingScreen.style.backgroundImage = 'none';
+          loadingScreen.style.backgroundColor = '#120b0b';
+        }
+        // Do not release dependencies: the game cannot start without /Data.rsdk.
+        // Keep the explicit error visible instead of producing a misleading runtime crash.
       }
-
-      Module['addRunDependency']('datafile_Data.data');
-      if (!Module['preloadResults']) Module['preloadResults'] = {};
-      Module['preloadResults'][PACKAGE_NAME] = { fromCache: false };
-
-      const assembled = await fetchAndAssemble();
-      processPackageData(assembled);
     }
 
-    if (Module['calledRun']) {
-      runWithFS(Module);
-    } else {
-      if (!Module['preRun']) Module['preRun'] = [];
-      Module['preRun'].push(runWithFS);
+    if (Module.calledRun) runWithFS(Module);
+    else {
+      if (!Module.preRun) Module.preRun = [];
+      Module.preRun.push(runWithFS);
     }
   }
 
   loadPackage({
-    "files": [{ "filename": "/Data.rsdk", "start": 0, "end": 208368695 }],
-    "remote_package_size": 208368695
+    files: [{ filename: '/Data.rsdk', start: 0, end: 208368695 }],
+    remote_package_size: 208368695
   });
 })();
