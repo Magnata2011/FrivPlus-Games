@@ -235,42 +235,85 @@
 
     <script type="text/javascript">
         // Reaproveita a tela e o CSS nativos do Sonic Mania.
-        // Conta os bytes recebidos dos 14 fragmentos de Data.data.
-        var sonicDownloadedBytes = 0;
-        var sonicExpectedBytes = 208368695;
-        var nativeFetch = window.fetch.bind(window);
-
-        window.fetch = function(input, init) {
-            return nativeFetch(input, init).then(function(response) {
-                var requestUrl = typeof input === 'string' ? input : (input && input.url);
-                if (requestUrl && /Data\.data\.part\d+$/.test(requestUrl) && response.ok && response.body) {
-                    var reader = response.clone().body.getReader();
-                    (function readChunk() {
-                        reader.read().then(function(result) {
-                            if (result.done) return;
-                            sonicDownloadedBytes += result.value.byteLength;
-                            var downloadedMB = (sonicDownloadedBytes / 1048576).toFixed(1);
-                            var totalMB = (sonicExpectedBytes / 1048576).toFixed(1);
-                            var downloadProgress = Math.min(60, (sonicDownloadedBytes / sonicExpectedBytes) * 60);
-                            if (mbText) mbText.textContent = downloadedMB + 'MB of ' + totalMB + 'MB';
-                            if (loadingBar) loadingBar.style.width = downloadProgress + '%';
-                            readChunk();
-                        }).catch(function(error) {
-                            console.warn('Não foi possível acompanhar o download do Sonic Mania:', error);
-                        });
-                    })();
-                }
-                return response;
-            });
-        };
-
+        // Mede os bytes recebidos de cada fragmento de Data.data.
         var loadingBar = document.getElementById('loading-bar');
         var loadingText = document.getElementById('loading-text');
         var mbText = document.getElementById('mb-text');
         var loadingScreen = document.getElementById('loading-screen');
         var fullscreenButton = document.getElementById('fullscreen-button');
         var canvas = document.getElementById('canvas');
-        var totalSizeMB = 198.8;
+
+        var sonicExpectedBytes = 208368695;
+        var sonicDownloadedBytes = 0;
+        var sonicPartProgress = new Map();
+        var nativeFetch = window.fetch.bind(window);
+
+        function updateSonicDownloadDisplay() {
+            var totalMB = sonicExpectedBytes / 1048576;
+            var downloadedMB = sonicDownloadedBytes / 1048576;
+            var downloadProgress = Math.min(60, (sonicDownloadedBytes / sonicExpectedBytes) * 60);
+
+            mbText.textContent = downloadedMB.toFixed(1) + 'MB of ' + totalMB.toFixed(1) + 'MB';
+            loadingBar.style.width = downloadProgress.toFixed(2) + '%';
+        }
+
+        function recalculateSonicDownloadedBytes() {
+            sonicDownloadedBytes = 0;
+            sonicPartProgress.forEach(function(bytes) {
+                sonicDownloadedBytes += bytes;
+            });
+            updateSonicDownloadDisplay();
+        }
+
+        window.fetch = function(input, init) {
+            var requestUrl = typeof input === 'string' ? input :
+                (input && typeof input.url === 'string' ? input.url : '');
+
+            if (!/Data\\.data\\.part\\d+$/.test(requestUrl)) {
+                return nativeFetch(input, init);
+            }
+
+            // Se uma parte for requisitada novamente, reinicia sua contagem
+            // para não somar duas vezes bytes de uma tentativa anterior.
+            sonicPartProgress.set(requestUrl, 0);
+            recalculateSonicDownloadedBytes();
+            loadingText.textContent = 'Baixando arquivos do jogo...';
+
+            return nativeFetch(input, init).then(function(response) {
+                if (!response.ok || !response.body || !response.clone) return response;
+
+                try {
+                    var reader = response.clone().body.getReader();
+                    (function readChunk() {
+                        reader.read().then(function(result) {
+                            if (result.done) return;
+                            var previous = sonicPartProgress.get(requestUrl) || 0;
+                            sonicPartProgress.set(requestUrl, previous + result.value.byteLength);
+                            recalculateSonicDownloadedBytes();
+                            readChunk();
+                        }).catch(function(error) {
+                            console.warn('Falha ao acompanhar os bytes do Sonic Mania:', error);
+                        });
+                    })();
+                } catch (error) {
+                    console.warn('O navegador não permitiu acompanhar o fluxo de download:', error);
+                }
+
+                return response;
+            });
+        };
+
+        var totalSizeMB = sonicExpectedBytes / 1048576;
+
+        // Falhas nos fragmentos não devem deixar a tela presa sem explicação.
+        window.addEventListener('unhandledrejection', function(event) {
+            var reason = event.reason;
+            var message = reason && reason.message ? reason.message : String(reason || '');
+            if (/Data\\.data\\.part\\d+|Network Error/i.test(message)) {
+                loadingText.textContent = 'Falha ao baixar os arquivos. Verifique a conexão e recarregue o jogo.';
+                console.error('Falha no download dos dados do Sonic Mania:', reason);
+            }
+        });
 
         var links = [
             "crunch arcade on top",
@@ -377,16 +420,13 @@
                     loadingBar.style.width = percent + '%';
                     mbText.textContent = (sonicDownloadedBytes / 1048576).toFixed(1) + 'MB of ' + (sonicExpectedBytes / 1048576).toFixed(1) + 'MB';
 
-                    if (percent < 20) loadingText.textContent = "getting jsdlivr stuff";
-                    else if (percent < 60) loadingText.textContent = "downloading game data...";
-                    else if (percent < 90) loadingText.textContent = "assembling Data.rsdk...";
-                    else loadingText.textContent = "almost there...";
+                    loadingText.textContent = "Inicializando o jogo...";
 
                 } else if (text.startsWith('Downloading part')) {
-                    loadingText.textContent = text;
+                    loadingText.textContent = "Baixando arquivos do jogo...";
                 } else if (text === 'Assembling Data.data...') {
-                    loadingBar.style.width = '65%';
-                    loadingText.textContent = "combining stuff";
+                    loadingBar.style.width = '60%';
+                    loadingText.textContent = "Montando os arquivos do jogo...";
                 }
             },
             totalDependencies: 0,
