@@ -269,7 +269,7 @@
             var requestUrl = typeof input === 'string' ? input :
                 (input && typeof input.url === 'string' ? input.url : '');
 
-            if (!/Data\\.data\\.part\\d+$/.test(requestUrl)) {
+            if (!/Data\.data\.part\d+$/.test(requestUrl)) {
                 return nativeFetch(input, init);
             }
 
@@ -309,7 +309,7 @@
         window.addEventListener('unhandledrejection', function(event) {
             var reason = event.reason;
             var message = reason && reason.message ? reason.message : String(reason || '');
-            if (/Data\\.data\\.part\\d+|Network Error/i.test(message)) {
+            if (/Data\.data\.part\d+|Network Error/i.test(message)) {
                 loadingText.textContent = 'Falha ao baixar os arquivos. Verifique a conexão e recarregue o jogo.';
                 console.error('Falha no download dos dados do Sonic Mania:', reason);
             }
